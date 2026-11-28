@@ -1075,6 +1075,10 @@ struct llama_model {
     ggml_backend_dev_t dev_layer(int il) const;
     ggml_backend_dev_t dev_output() const;
 
+    // the layer whose weights cache slot il runs: il itself, except in a looped model whose later passes run the weights
+    // of earlier layers with caches of their own (inkling2_loop); never above il
+    virtual int layer_phys(int il) const { return il; }
+
     ggml_backend_buffer_type_t select_buft(int il) const;
 
     bool has_tensor_overrides() const;

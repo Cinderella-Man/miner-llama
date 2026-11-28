@@ -1920,6 +1920,92 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         pimpl->dev_layer[il] = get_layer_buft_list(il);
     }
 
+    // LLAMA_LOOP_SLOTS (C1211): the cache slots of a looped model's later passes run the weights of earlier layers
+    // (inkling2_loop: 24 layers of weights, the middle 12 run three times, 48 slots). Placed by index (=0, upstream's
+    // placement), those slots land on later devices than their weights, and each visit of one crosses devices twice:
+    // the projections run where the weights are, the attention where the cache is. =1 (the default) puts every slot on
+    // the device of the layer it runs, and splits over the layers of weights with each counting one unit per slot it
+    // serves (a repeated layer runs and keeps a cache once per pass), so the splits and n_gpu_layers count the same
+    // n_layer_all + 1 units as before. =2 the same placement, with every layer of weights counting the same (one card
+    // holds as many layers as the next; the repeated layers' extra caches are not counted). A model without repeated
+    // slots is placed by index whatever the value
+    {
+        bool looped = false;
+        for (int il = 0; il < n_layer_all && !looped; ++il) {
+            looped = layer_phys(il) != il;
+        }
+        int loop_slots = 1;
+        if (const char * s = getenv("LLAMA_LOOP_SLOTS"); s != nullptr && *s != '\0') {
+            if (strcmp(s, "0") == 0 || strcmp(s, "1") == 0 || strcmp(s, "2") == 0) {
+                loop_slots = atoi(s);
+            } else {
+                LLAMA_LOG_WARN("%s: LLAMA_LOOP_SLOTS='%s' is not 0, 1 or 2: using 1\n", __func__, s);
+            }
+        }
+        if (looped && loop_slots == 0) {
+            LLAMA_LOG_INFO("%s: the cache slots of the repeated layers are placed by index (LLAMA_LOOP_SLOTS=0)\n", __func__);
+        } else if (looped) {
+            // the slots that run each layer's weights
+            std::vector<int> n_slot(n_layer_all, 0);
+            for (int il = 0; il < n_layer_all; ++il) {
+                const int p = layer_phys(il);
+                GGML_ASSERT(p >= 0 && p <= il && layer_phys(p) == p);
+                n_slot[p]++;
+            }
+            const int n_weight = (int) std::count_if(n_slot.begin(), n_slot.end(), [](int n) { return n > 0; });
+
+            // each layer of weights takes its units along the line of n_layer_all slots and sits in their middle, so a
+            // layer of one unit sits where it would by index; the device follows from the splits as above
+            double start = 0.0;
+            for (int p = 0; p < n_layer_all; ++p) {
+                if (n_slot[p] == 0) {
+                    continue;
+                }
+                const double len = loop_slots == 1 ? double(n_slot[p]) : double(n_layer_all)/n_weight;
+                const double pos = start + (len - 1.0)/2;
+                start += len;
+                llama_model::impl::layer_dev ld = { cpu_dev, &pimpl->cpu_buft_list };
+                if (pos >= i_gpu_start && pos - i_gpu_start < act_gpu_layers) {
+                    const float frac = float((pos - i_gpu_start)/act_gpu_layers);
+                    const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), frac) - splits.begin();
+                    auto * dev = devices.at(layer_gpu).dev;
+                    ld = { dev, &pimpl->gpu_buft_list.at(dev) };
+                }
+                pimpl->dev_layer[p] = ld;
+            }
+            for (int il = 0; il < n_layer_all; ++il) {
+                const int p = layer_phys(il);
+                pimpl->dev_layer[il] = pimpl->dev_layer[p];
+                if (p != il) {
+                    LLAMA_LOG_DEBUG("load_tensors: cache slot %3d runs layer %3d on device %s\n", il, p,
+                            ggml_backend_dev_name(pimpl->dev_layer[il].dev));
+                }
+            }
+
+            // the layers of weights and the slots on each device, in order
+            std::string placed;
+            for (int p = 0; p < n_layer_all; ) {
+                if (n_slot[p] == 0) {
+                    ++p;
+                    continue;
+                }
+                auto * dev = pimpl->dev_layer[p].dev;
+                int last = p;
+                int slots = 0;
+                for (int q = p; q < n_layer_all && (n_slot[q] == 0 || pimpl->dev_layer[q].dev == dev); ++q) {
+                    if (n_slot[q] > 0) {
+                        last   = q;
+                        slots += n_slot[q];
+                    }
+                }
+                placed += format("%s%s: layers %d-%d (%d slots)", placed.empty() ? "" : ", ", ggml_backend_dev_name(dev), p, last, slots);
+                p = last + 1;
+            }
+            LLAMA_LOG_INFO("%s: %d cache slots on the devices of the %d layers they run (LLAMA_LOOP_SLOTS=%d): %s\n",
+                    __func__, n_layer_all, n_weight, loop_slots, placed.c_str());
+        }
+    }
+
     // nextn_device (--mtp-device) puts the MTP (nextn) layers and their KV on that GPU (the MTP pipeline guesser's
     // rows then queue behind that device's work only; the first GPU's queue never waits on another device)
     if (const int k = params.nextn_device; k >= 0 && hparams.n_layer_nextn > 0) {
