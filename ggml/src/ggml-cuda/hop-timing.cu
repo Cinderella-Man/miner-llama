@@ -41,7 +41,7 @@ struct hop_key_vals {
 struct hop_timing_state {
     std::mutex   mu;
     int          mode = -1;  // -1 not read yet, 0 off, 1 on
-    bool         reported = false;
+    unsigned long long last_report = ~0ull;  // n_done + n_incomplete at the last summary
     hop_rec *    recs = nullptr;                  // pinned, mapped, portable
     unsigned long long * cal_word = nullptr;      // pinned, mapped, portable
     unsigned long long   seq = 0;
@@ -206,10 +206,17 @@ int ggml_cuda_hop_timing_begin(int dev_src, cudaStream_t stream_src, int dev_dst
     int cur = 0;
     CUDA_CHECK(cudaGetDevice(&cur));
     const long long t = now_ns();
+    // a card is calibrated before its first hop is timed; a stale calibration is renewed at most once per hop, so that
+    // the renewals do not stall one token for every card
     for (const int dev : {dev_src, dev_dst}) {
-        if (st.cal_at[dev] == 0 || t - st.cal_at[dev] > HOP_T_RECAL_NS) {
+        if (st.cal_at[dev] == 0) {
             hop_t_calibrate(st, dev);
-            break;  // at most one calibration per hop, so a late one does not stall a token for every card
+        }
+    }
+    for (const int dev : {dev_src, dev_dst}) {
+        if (t - st.cal_at[dev] > HOP_T_RECAL_NS) {
+            hop_t_calibrate(st, dev);
+            break;
         }
     }
     if (st.seq >= (unsigned long long) HOP_T_LAG) {
@@ -262,10 +269,8 @@ void ggml_cuda_hop_timing_report(void) {
         return;
     }
     std::lock_guard<std::mutex> lock(st.mu);
-    if (st.reported) {
-        return;
-    }
-    st.reported = true;
+    // called from every CUDA context's destructor: a server frees a context while it starts, so each call summarises
+    // everything so far and timing goes on; a call that has nothing new to add prints nothing
     int n_dev = 0;
     CUDA_CHECK(cudaGetDeviceCount(&n_dev));
     for (int d = 0; d < n_dev && d < GGML_CUDA_MAX_DEVICES; ++d) {
@@ -278,8 +283,12 @@ void ggml_cuda_hop_timing_report(void) {
     for (unsigned long long s = first; s < st.seq; ++s) {
         hop_t_take(st, st.recs[s % HOP_T_N]);
     }
-    GGML_LOG_WARN("%s: %llu card hops timed, %llu without both stamps; per boundary, size class and path: count, hop "
-            "(source done -> destination go) median / p10 / p90 us, host ahead (enqueue -> source done) median us\n",
+    if (st.n_done + st.n_incomplete == st.last_report) {
+        return;
+    }
+    st.last_report = st.n_done + st.n_incomplete;
+    GGML_LOG_WARN("%s: %llu card hops timed so far, %llu without both stamps; per boundary, size class and path: count, "
+            "hop (source done -> destination go) median / p10 / p90 us, host ahead (enqueue -> source done) median us\n",
             __func__, st.n_done, st.n_incomplete);
     for (auto & kv : st.agg) {
         std::vector<float> & h = kv.second.hop_us;
@@ -297,7 +306,6 @@ void ggml_cuda_hop_timing_report(void) {
         }
     }
     if (st.out != nullptr) {
-        fclose(st.out);
-        st.out = nullptr;
+        fflush(st.out);  // kept open: the process may go on; the C library closes it at exit
     }
 }
