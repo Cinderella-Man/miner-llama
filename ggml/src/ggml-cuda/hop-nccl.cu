@@ -20,7 +20,6 @@ struct hop_nccl_state {
     int        mode       = -1;  // -1 not read yet, 0 off, 1 pairs without peer access, 2 every pair
     bool       init_tried = false;
     bool       ok         = false;
-    bool       reported   = false;
     int        n_dev      = 0;
     size_t     max_bytes  = 0;   // GGML_CUDA_HOP_NCCL_MAX_KB, 0: no limit
 #ifdef GGML_USE_NCCL
@@ -28,6 +27,7 @@ struct hop_nccl_state {
 #endif
     signed char peer[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};  // 0 unknown, 1 no peer access, 2 peer access
     int64_t    n_hops = 0, n_bytes = 0;
+    int64_t    n_hops_reported = 0;
 };
 
 } // namespace
@@ -124,24 +124,17 @@ bool ggml_cuda_hop_nccl_copy(int src_physical, cudaStream_t stream_src, int dst_
 
 void ggml_cuda_hop_nccl_report(void) {
 #ifdef GGML_USE_NCCL
+    // A server frees a context while it starts, so this runs before most hops: it logs the count so far (when it grew)
+    // and leaves the communicators in place; they live until the process ends, when the driver frees them
     hop_nccl_state & st = hop_n();
     if (st.mode <= 0) {
         return;
     }
     std::lock_guard<std::mutex> lock(st.mu);
-    if (st.reported || !st.ok) {
+    if (!st.ok || st.n_hops == st.n_hops_reported) {
         return;
     }
-    st.reported = true;
-    GGML_LOG_WARN("%s: %lld card hops through NCCL, %.2f MiB\n", __func__, (long long) st.n_hops, st.n_bytes / 1048576.0);
-    for (int i = 0; i < st.n_dev; ++i) {
-        ggml_cuda_set_device(i);
-        CUDA_CHECK(cudaDeviceSynchronize());
-    }
-    for (ncclComm_t c : st.comms) {
-        ncclCommDestroy(c);
-    }
-    st.comms.clear();
-    st.ok = false;
+    st.n_hops_reported = st.n_hops;
+    GGML_LOG_WARN("%s: %lld card hops through NCCL so far, %.2f MiB\n", __func__, (long long) st.n_hops, st.n_bytes / 1048576.0);
 #endif
 }

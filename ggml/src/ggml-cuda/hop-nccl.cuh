@@ -25,5 +25,6 @@ bool ggml_cuda_hop_nccl_takes(int src_physical, int dst_physical, size_t nbytes)
 // returns false, having enqueued nothing, when the build has no NCCL or the communicators could not be made
 bool ggml_cuda_hop_nccl_copy(int src_physical, cudaStream_t stream_src, int dst_physical, cudaStream_t stream_dst,
         void * dst, const void * src, size_t nbytes);
-// logs the hops it made and destroys the communicators; called from a CUDA context's destructor (once)
+// logs the hops made so far when the count grew; called from every CUDA context's destructor (a server frees one while
+// it starts); the communicators stay until the process ends
 void ggml_cuda_hop_nccl_report(void);

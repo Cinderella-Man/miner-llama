@@ -1355,8 +1355,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
     ggml_cuda_keepalive_quiesce();
-    ggml_cuda_hop_timing_report(); // GGML_CUDA_HOP_TIMING: once, at the first context freed; nothing when off
-    ggml_cuda_hop_nccl_report();   // GGML_CUDA_HOP_NCCL: the same
+    ggml_cuda_hop_timing_report(); // GGML_CUDA_HOP_TIMING: everything so far at every context freed; nothing when off
+    ggml_cuda_hop_nccl_report();   // GGML_CUDA_HOP_NCCL: the hops so far, communicators kept; nothing when off
 
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         if (hop_mailboxes[i] != nullptr) {
