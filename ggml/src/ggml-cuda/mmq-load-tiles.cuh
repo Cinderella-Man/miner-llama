@@ -4,6 +4,10 @@
 
 #include "mmq.cuh"
 
+#ifdef GGML_CUDA_MMQ_IQ2_PRMT_TU
+#include "mmq-iq2-prmt.cuh" // GGML_CUDA_MMQ_IQ2_PRMT (C1189): the IQ2 loaders below decode with PRMT in these kernels
+#endif // GGML_CUDA_MMQ_IQ2_PRMT_TU
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q1_0(
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     GGML_UNUSED(x_gate);
@@ -1254,6 +1258,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int l = 0; l < QR2_XXS; ++l) {
+#ifdef GGML_CUDA_MMQ_IQ2_PRMT_TU
+            int grid0, grid1;
+            ggml_cuda_iq2_prmt_decode(iq2xxs_prmt_codes[aux8[l]], ggml_cuda_iq2_prmt_pairs7((aux32 >> (7 * l)) & 0x7F), grid0, grid1);
+#else
             const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[l]];
             const uint32_t signs = unpack_ksigns(aux32 >> (7 * l));
 
@@ -1262,6 +1270,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
             const int grid1 = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif // GGML_CUDA_MMQ_IQ2_PRMT_TU
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid0;
@@ -1319,6 +1328,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
     #pragma unroll
         for (int l = 0; l < QR2_XS; ++l) {
+#ifdef GGML_CUDA_MMQ_IQ2_PRMT_TU
+            int grid_l, grid_h;
+            ggml_cuda_iq2_prmt_decode(iq2xs_prmt_codes[q2[l] & 0x1FF], ggml_cuda_iq2_prmt_pairs7(q2[l] >> 9), grid_l, grid_h);
+#else
             const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l] & 0x1FF];
             const uint32_t signs = unpack_ksigns(q2[l] >> 9);
 
@@ -1327,6 +1340,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
             const int signs1 = __vcmpne4(signs & 0x80402010, 0);
             const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+#endif // GGML_CUDA_MMQ_IQ2_PRMT_TU
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;
@@ -1390,6 +1404,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int l = 0; l < QR2_S; ++l) {
+#ifdef GGML_CUDA_MMQ_IQ2_PRMT_TU
+            int grid_l, grid_h;
+            ggml_cuda_iq2_prmt_decode(iq2s_prmt_codes[qs[l] | ((qh << (8-2*l)) & 0x300)], ggml_cuda_iq2_prmt_pairs8(signs_packed_8[l]), grid_l, grid_h);
+#else
             const int * grid_pos = (const int *)(iq2s_grid + (qs[l] | ((qh << (8-2*l)) & 0x300)));
 
             const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
@@ -1397,6 +1415,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
             const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
             const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
+#endif // GGML_CUDA_MMQ_IQ2_PRMT_TU
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
             x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = grid_l;

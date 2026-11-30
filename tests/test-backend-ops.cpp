@@ -15569,6 +15569,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n : {9, 64, 512}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ1_M, GGML_TYPE_F32, 512, 10, false, 640, n, 2560));
     }
+    // Miner Llama, C1189 (GGML_CUDA_MMQ_IQ2_PRMT): the same cases for the IQ2 types whose MMQ tile loaders decode with PRMT
+    // in the switch's kernels; with GGML_CUDA_MMQ_J64_I64 too, IQ2_XXS's 49- to 64-column launches take its 64-row copy.
+    for (ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S}) {
+        for (int64_t n : {9, 16, 17, 32, 48, 63, 64, 65, 128, 129, 256, 512}) {
+            for (int64_t m : {64, 128, 1000}) {
+                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, 2560, {1, 1}, {1, 1}));
+            }
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 256, n, 512, {2, 3}, {2, 1}));
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 32, 10, true,  640, n, 2560));
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 32, 10, false, 640, n, 2560));
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 32, 10, false, 1000, n, 1024));
+            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, n, 640, 2560, true, 32, 10, true));
+        }
+        for (int64_t n : {9, 64, 512}) {
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 512, 10, false, 640, n, 2560));
+        }
+    }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
 
     // multiple blocks per row: exercises the block-stride loop and the

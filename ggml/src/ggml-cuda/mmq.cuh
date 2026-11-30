@@ -1716,8 +1716,30 @@ void mul_mat_q_j64_i64(ggml_backend_cuda_context & ctx, const mmq_args & args, c
 ;
 #endif // GGML_CUDA_MMQ_J64_I64_TU
 
+// GGML_CUDA_MMQ_IQ2_PRMT (C1189) with GGML_CUDA_MMQ_J64_I64: IQ2_XXS's J=64 launch with the 64-row tile and the PRMT tile
+// loader (mmq-iq2-prmt.cuh); defined and instantiated only in template-instances/mmq-instance-j64i64-iq2prmt-iq2_xxs.cu.
+template <ggml_type type, bool fallback, ggml_prec prec_src1>
+void mul_mat_q_j64_i64_iq2_prmt(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)
+#if defined(GGML_CUDA_MMQ_J64_I64_TU) && defined(GGML_CUDA_MMQ_IQ2_PRMT_TU)
+{
+    static const bool logged = [] {
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        GGML_LOG_INFO("%s: GGML_CUDA_MMQ_J64_I64 with GGML_CUDA_MMQ_IQ2_PRMT: first launch of %s's J=64 kernel (%s), tile %d x %d\n",
+            __func__, ggml_type_name(type), fallback ? "row check" : "no row check",
+            ggml_cuda_mmq_get_config(type, 64, fallback, cc, prec_src1).I, ggml_cuda_mmq_get_config(type, 64, fallback, cc, prec_src1).J);
+        return true;
+    }();
+    GGML_UNUSED(logged);
+    launch_mul_mat_q<type, 64, fallback, prec_src1, /*has_fusion =*/ false>(ctx, args, stream);
+}
+#else
+;
+#endif // defined(GGML_CUDA_MMQ_J64_I64_TU) && defined(GGML_CUDA_MMQ_IQ2_PRMT_TU)
+
+// static (Miner Llama, C1189): each translation unit keeps its own copy, so the GGML_CUDA_MMQ_IQ2_PRMT translation units'
+// copies (which launch their own kernels) are never merged with the ones of the upstream kernels.
 template <ggml_type type, bool fallback, ggml_prec prec_src1, bool has_fusion, bool kq_fp32 = false>
-void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+static void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     switch (args.J_best) {
         case   8:
             launch_mul_mat_q<type,   8, fallback, prec_src1, has_fusion, kq_fp32>(ctx, args, stream);
@@ -1744,7 +1766,11 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             if constexpr (ggml_cuda_mmq_j64_i64_type(type) && prec_src1 == GGML_PREC_Q8 && !has_fusion && !kq_fp32) {
                 if (ggml_cuda_mmq_j64_i64()) {
+#ifdef GGML_CUDA_MMQ_IQ2_PRMT_TU
+                    mul_mat_q_j64_i64_iq2_prmt<type, fallback, prec_src1>(ctx, args, stream);
+#else
                     mul_mat_q_j64_i64<type, fallback, prec_src1>(ctx, args, stream);
+#endif // GGML_CUDA_MMQ_IQ2_PRMT_TU
                     break;
                 }
             }
@@ -1819,6 +1845,31 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
     }
 }
 
+// GGML_CUDA_MMQ_IQ2_PRMT (C1189; mmq.cu): the prompt products of IQ2_XXS, IQ2_XS and IQ2_S with the PRMT tile loaders
+// (mmq-iq2-prmt.cuh). Defined and instantiated only in template-instances/mmq-instance-iq2prmt-*.cu, whose kernels are their
+// own copies (mul_mat_q and everything that launches it have internal linkage); those types have no fused or FP32-scale path.
+template <ggml_type type>
+void mul_mat_q_case_iq2_prmt(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)
+#ifdef GGML_CUDA_MMQ_IQ2_PRMT_TU
+{
+    static_assert(type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S, "IQ2 types only");
+    static_assert(!ggml_cuda_mmq_kq_fp32scale_type(type) && !ggml_cuda_mmq_fusion_supported(type), "no such path");
+    static const bool logged = [] {
+        GGML_LOG_INFO("%s: GGML_CUDA_MMQ_IQ2_PRMT: first prompt product of %s with the PRMT tile loader\n", __func__,
+            ggml_type_name(type));
+        return true;
+    }();
+    GGML_UNUSED(logged);
+    if (ggml_cuda_mmq_needs_fallback(args.nrows_x)) {
+        mul_mat_q_switch_fusion<type, /*fallback =*/ true, GGML_PREC_Q8>(ctx, args, stream);
+    } else {
+        mul_mat_q_switch_fusion<type, /*fallback =*/ false, GGML_PREC_Q8>(ctx, args, stream);
+    }
+}
+#else
+;
+#endif // GGML_CUDA_MMQ_IQ2_PRMT_TU
+
 #define DECL_MMQ_CASE(type)                                                        \
     template void mul_mat_q_case<type, GGML_PREC_Q8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \
 
@@ -1831,6 +1882,20 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
 #define DECL_MMQ_J64_I64(type)                                                                                                    \
     template void mul_mat_q_j64_i64<type, false, GGML_PREC_Q8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream); \
     template void mul_mat_q_j64_i64<type, true,  GGML_PREC_Q8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)  \
+
+// GGML_CUDA_MMQ_IQ2_PRMT (C1189): only in template-instances/mmq-instance-iq2prmt-*.cu and mmq-instance-j64i64-iq2prmt-iq2_xxs.cu.
+#define DECL_MMQ_CASE_IQ2_PRMT(type)                                                                                              \
+    template void mul_mat_q_case_iq2_prmt<type>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \
+
+#define DECL_MMQ_J64_I64_IQ2_PRMT(type)                                                                                           \
+    template void mul_mat_q_j64_i64_iq2_prmt<type, false, GGML_PREC_Q8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream); \
+    template void mul_mat_q_j64_i64_iq2_prmt<type, true,  GGML_PREC_Q8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)  \
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+extern DECL_MMQ_CASE_IQ2_PRMT(GGML_TYPE_IQ2_XXS);
+extern DECL_MMQ_CASE_IQ2_PRMT(GGML_TYPE_IQ2_XS);
+extern DECL_MMQ_CASE_IQ2_PRMT(GGML_TYPE_IQ2_S);
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 extern DECL_MMQ_CASE(GGML_TYPE_Q1_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q2_0);

@@ -7,6 +7,29 @@
 
 #include <cstdint>
 
+// GGML_CUDA_MMQ_IQ2_PRMT (C1189, Q1927): the prompt products of IQ2_XXS, IQ2_XS and IQ2_S take a second copy of their MMQ
+// kernels (template-instances/mmq-instance-iq2prmt-*.cu) whose tile loaders decode each 8 weights' grid values and signs
+// with PRMT from a nibble code table (mmq-iq2-prmt.cuh) instead of __vcmpne4, XOR and __vsub4 per 4 weights. They write the
+// same int8 tile, so the results are the same; only the loaders' instruction count changes. With it off every kernel and
+// launch is upstream's. IQ2_XXS's 64-row J=64 copy (GGML_CUDA_MMQ_J64_I64) has its PRMT twin.
+// 0 (default) off; 1 compute capability 6.1 only; 2 any NVIDIA GPU (for tests; Turing and newer take the MMA tile).
+static bool ggml_cuda_mmq_iq2_prmt() {
+    static const int mode = [] {
+        const char * env = getenv("GGML_CUDA_MMQ_IQ2_PRMT");
+        const int m = env != nullptr ? atoi(env) : 0;
+        if (m != 0) {
+            GGML_LOG_INFO("%s: GGML_CUDA_MMQ_IQ2_PRMT=%d: IQ2_XXS, IQ2_XS and IQ2_S prompt tiles decoded with PRMT (%s)\n",
+                          __func__, m, m == 2 ? "any NVIDIA GPU" : "compute 6.1 only");
+        }
+        return m;
+    }();
+    if (mode == 0) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && (mode == 2 || (mode == 1 && cc == GGML_CUDA_CC_DP4A));
+}
+
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
         case GGML_TYPE_Q1_0:
@@ -54,12 +77,30 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             mul_mat_q_case<GGML_TYPE_IQ1_M, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_IQ2_XXS:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (ggml_cuda_mmq_iq2_prmt()) { // GGML_CUDA_MMQ_IQ2_PRMT (C1189)
+                mul_mat_q_case_iq2_prmt<GGML_TYPE_IQ2_XXS>(ctx, args, stream);
+                break;
+            }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             mul_mat_q_case<GGML_TYPE_IQ2_XXS, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_IQ2_XS:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (ggml_cuda_mmq_iq2_prmt()) { // GGML_CUDA_MMQ_IQ2_PRMT (C1189)
+                mul_mat_q_case_iq2_prmt<GGML_TYPE_IQ2_XS>(ctx, args, stream);
+                break;
+            }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             mul_mat_q_case<GGML_TYPE_IQ2_XS, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_IQ2_S:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (ggml_cuda_mmq_iq2_prmt()) { // GGML_CUDA_MMQ_IQ2_PRMT (C1189)
+                mul_mat_q_case_iq2_prmt<GGML_TYPE_IQ2_S>(ctx, args, stream);
+                break;
+            }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             mul_mat_q_case<GGML_TYPE_IQ2_S, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_IQ3_XXS:
