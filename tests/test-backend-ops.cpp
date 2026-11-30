@@ -1552,6 +1552,12 @@ struct test_case {
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
     virtual bool use_weight_context() { return false; }
 
+    // perf mode: tensors for build_graph's other outputs, and those outputs; eval_perf runs the case's op in turns over
+    // the first output and these, so a case can give each turn its own weights (test_ninth keeps the L2 cache cold)
+    virtual int perf_max_tensors() { return 0; }
+    std::vector<ggml_tensor *> perf_extra_outs;
+    bool perf_build = false; // true while eval_perf calls build_graph
+
     // false reports the test as not supported on the tested backend, for properties only some backends promise
     virtual bool supported_by(ggml_backend_t backend) {
         GGML_UNUSED(backend);
@@ -2256,7 +2262,7 @@ struct test_case {
         static const size_t graph_nodes = 8192;
 
         ggml_init_params params = {
-            /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead_custom(graph_nodes, false),
+            /* .mem_size = */ ggml_tensor_overhead()*(128 + perf_max_tensors()) + ggml_graph_overhead_custom(graph_nodes, false),
             /* .mem_base = */ NULL,
             /* .no_alloc = */ true,
         };
@@ -2267,8 +2273,14 @@ struct test_case {
         ggml_context_ptr ctx_weights(use_weights ? ggml_init(params) : nullptr);
         GGML_ASSERT(!use_weights || ctx_weights);
 
+        perf_extra_outs.clear();
+        perf_build                    = true;
         ggml_tensor * out             = build_graph(ctx.get(), ctx_weights.get());
+        perf_build                    = false;
         current_op_name               = op_desc(out);
+        // the outputs the op runs in turns over: out, then any others build_graph made (perf_extra_outs)
+        std::vector<ggml_tensor *> outs = { out };
+        outs.insert(outs.end(), perf_extra_outs.begin(), perf_extra_outs.end());
         if (!matches_filter(out, op_names_filter)) {
             //printf("  %s: skipping\n", op_desc(out).c_str());
             return true;
@@ -2310,7 +2322,9 @@ struct test_case {
 
         // build graph
         ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
-        ggml_build_forward_expand(gf, out);
+        for (ggml_tensor * o : outs) {
+            ggml_build_forward_expand(gf, o);
+        }
 
         // warmup run
         ggml_status status = ggml_backend_graph_compute(backend, gf);
@@ -2319,28 +2333,31 @@ struct test_case {
             return false;
         }
 
-        // determine number of runs
+        // determine number of runs: each output in outs runs once from the expand above; the duplicates below add the
+        // rest, up to the graph's room (with one output: as many as before)
         int n_runs;
         bool is_cpu = ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
+        const int64_t n_outs = (int64_t) outs.size();
+        const int64_t room   = ggml_graph_size(gf) - ggml_graph_n_nodes(gf);
         if (op_flops(out) > 0) {
             // based on flops
             const uint64_t GFLOP = 1000 * 1000 * 1000;
             const uint64_t target_flops_cpu =   8ULL * GFLOP;
             const uint64_t target_flops_gpu = 100ULL * GFLOP;
             uint64_t target_flops = is_cpu ? target_flops_cpu : target_flops_gpu;
-            n_runs = (int)std::min<int64_t>(ggml_graph_size(gf) - ggml_graph_n_nodes(gf), target_flops / op_flops(out)) + 1;
+            n_runs = (int)(n_outs + std::min<int64_t>(room, std::max<int64_t>(0, (int64_t)(target_flops / op_flops(out)) + 1 - n_outs)));
         } else {
             // based on memory size
             const size_t GB = 1ULL << 30;
             const size_t target_size_cpu =  8 * GB;
             const size_t target_size_gpu = 32 * GB;
             size_t target_size = is_cpu ? target_size_cpu : target_size_gpu;
-            n_runs = (int)std::min<int64_t>(ggml_graph_size(gf) - ggml_graph_n_nodes(gf), target_size / op_size(out)) + 1;
+            n_runs = (int)(n_outs + std::min<int64_t>(room, std::max<int64_t>(0, (int64_t)(target_size / op_size(out)) + 1 - n_outs)));
         }
 
-        // duplicate the op
-        for (int i = 1; i < n_runs; i++) {
-            ggml_graph_add_node(gf, out);
+        // duplicate the op, in turns over the outputs
+        for (int i = (int) n_outs; i < n_runs; i++) {
+            ggml_graph_add_node(gf, outs[i % n_outs]);
         }
 
         // calculate memory
@@ -2356,7 +2373,8 @@ struct test_case {
             return size;
         };
         for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
-            if (ggml_is_view_op(ggml_graph_node(gf, i)->op) || ggml_graph_node(gf, i) == out) {
+            if (ggml_is_view_op(ggml_graph_node(gf, i)->op) ||
+                    std::find(outs.begin(), outs.end(), ggml_graph_node(gf, i)) != outs.end()) {
                 continue;
             }
             mem += tensor_op_size(ggml_graph_node(gf, i));
@@ -7066,6 +7084,122 @@ struct test_mul_mat_id_dup : public test_mul_mat_id {
             } else {
                 init_tensor_uniform(t);
             }
+        }
+    }
+};
+
+// C1221 (Q996): one weight product of a model layer, in full or at one card's share under tensor split (the shapes and
+// how they were found: docs/data/2026-11-30_c1221_ninth_bench), as MUL_MAT or MUL_MAT_ID, the weights in a weights
+// buffer. A model's pass reads each weight once, so in perf mode the case runs its op in turns over enough copies of
+// the weights that the bytes a turn reads (at least 16 MiB in all) have left the L2 cache by the copy's next turn; one
+// small weight run again and again would be read from the cache and look faster than it is in the model. The copies
+// share the activations (as a layer's products do), hold the first weight's bytes (quantizing each on a slow host
+// would take minutes), and each MUL_MAT_ID copy has its own expert ids. Eval mode checks one copy against the
+// reference. Listed only with GGML_TEST_NINTH=1; select them with -p '^ninth=' (one model: -p '^ninth=fn,').
+struct test_ninth : public test_case {
+    const std::string model;
+    const ggml_type   type_a;
+    const int64_t     k;      // the weight's ne0
+    const int64_t     m;      // its rows (ne1)
+    const int64_t     n;      // tokens
+    const int         n_mats; // experts; 0 for MUL_MAT
+    const int         n_used;
+    const bool        b;      // MUL_MAT_ID: one activation row for every expert (gate, up), else one per expert (down)
+
+    static constexpr size_t cold_bytes     = size_t(16) << 20;
+    static constexpr size_t max_copy_bytes = size_t(2048) << 20; // the weights of all copies (the P106 has 6 GB)
+    static constexpr int    max_copies     = 512;
+
+    ggml_tensor * a0 = nullptr;
+
+    // the bytes of one weight tensor, and those one run of the op reads (MUL_MAT_ID: at most n * n_used experts)
+    size_t weight_bytes() const { return ggml_row_size(type_a, k) * m * std::max(n_mats, 1); }
+    size_t read_bytes() const {
+        const int64_t e = n_mats ? std::min<int64_t>(n_mats, n * n_used) : 1;
+        return ggml_row_size(type_a, k) * m * e;
+    }
+    int copies() const {
+        int c = (int) std::min<size_t>(max_copies, (cold_bytes + read_bytes() - 1) / read_bytes());
+        c = std::min<int>(c, (int) std::max<size_t>(1, max_copy_bytes / weight_bytes()));
+        return std::max(c, 1);
+    }
+
+    std::string vars() override {
+        std::string s = "ninth=" + model + "," + VARS_TO_STR4(type_a, k, m, n);
+        if (n_mats) {
+            s += "," + VARS_TO_STR3(n_mats, n_used, b);
+        }
+        return s + ",perf_copies=" + std::to_string(copies());
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * m * n * k * (n_mats ? n_used : 1);
+    }
+
+    bool use_weight_context() override { return true; }
+
+    int perf_max_tensors() override { return 4 * copies() + 8; }
+
+    test_ninth(const std::string & model, ggml_type type_a, int64_t k, int64_t m, int64_t n,
+               int n_mats = 0, int n_used = 0, bool b = false)
+        : model(model), type_a(type_a), k(k), m(m), n(n), n_mats(n_mats), n_used(n_used), b(b) {
+        GGML_ASSERT(n_mats == 0 || (n_used > 0 && n_used <= n_mats));
+    }
+
+    ggml_tensor * build_op(ggml_context * ctx, ggml_tensor * a, ggml_tensor * x) {
+        if (n_mats == 0) {
+            return ggml_mul_mat(ctx, a, x);
+        }
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_set_name(ids, "ids");
+        if (n_used != n_mats) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+            ggml_set_name(ids, "view_of_ids");
+        }
+        return ggml_mul_mat_id(ctx, a, x, ids);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_context * ctx_a = ctx_weights ? ctx_weights : ctx;
+        a0 = ggml_new_tensor_3d(ctx_a, type_a, k, m, std::max(n_mats, 1));
+        ggml_set_name(a0, "a");
+        ggml_tensor * x = n_mats ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, b ? 1 : n_used, n)
+                                 : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(x, "b");
+        ggml_tensor * out = build_op(ctx, a0, x);
+        ggml_set_name(out, "out");
+        if (perf_build) {
+            for (int i = 1; i < copies(); i++) {
+                ggml_tensor * a = ggml_new_tensor_3d(ctx_a, type_a, k, m, std::max(n_mats, 1));
+                ggml_set_name(a, "a_copy");
+                perf_extra_outs.push_back(build_op(ctx, a, x));
+            }
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32 && strcmp(t->name, "a_copy") != 0) {
+                init_tensor_uniform(t);
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "a_copy") == 0) {
+                ggml_backend_tensor_copy(a0, t);
+            }
+        }
+        if (n_mats) {
+            init_mul_mat_id_ids(ctx, n_mats);
         }
     }
 };
@@ -18250,6 +18384,166 @@ static bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu,
     return n_fail == 0;
 }
 
+// C1221 (Q996): test_ninth's cases, one Qwen3.8-Flash-Next layer of each kind (Swift GSQ-RCO Q2_0's types) and one
+// Qwen3.6-35B-A3B layer of each kind (Q4_K_M's types), each weight product in full and at each card's share of nine
+// under tensor split, at 1, 4 and 256 tokens; the list is docs/data/2026-11-30_c1221_ninth_bench/cases.inc, written by
+// that folder's run/split_shares.py. Added to the test and perf lists only with GGML_TEST_NINTH=1.
+static std::vector<std::unique_ptr<test_case>> make_test_cases_ninth() {
+    std::vector<std::unique_ptr<test_case>> test_cases;
+    auto ninth = [&](const char * model, ggml_type type, int64_t k, int64_t m, int64_t n) {
+        test_cases.emplace_back(new test_ninth(model, type, k, m, n));
+    };
+    auto ninth_id = [&](const char * model, ggml_type type, int64_t k, int64_t m, int64_t n, int n_mats, int n_used,
+                        bool b) {
+        test_cases.emplace_back(new test_ninth(model, type, k, m, n, n_mats, n_used, b));
+    };
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 10240, 1);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 10240, 4);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 10240, 256);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 1280, 1);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 1280, 4);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 1280, 256);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 6144, 1);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 6144, 4);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 6144, 256);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 768, 1);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 768, 4);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 768, 256);
+    ninth("fn", GGML_TYPE_BF16, 2560, 48, 1);
+    ninth("fn", GGML_TYPE_BF16, 2560, 48, 4);
+    ninth("fn", GGML_TYPE_BF16, 2560, 48, 256);
+    ninth("fn", GGML_TYPE_BF16, 2560, 6, 1);
+    ninth("fn", GGML_TYPE_BF16, 2560, 6, 4);
+    ninth("fn", GGML_TYPE_BF16, 2560, 6, 256);
+    ninth("fn", GGML_TYPE_IQ4_XS, 6144, 2560, 1);
+    ninth("fn", GGML_TYPE_IQ4_XS, 6144, 2560, 4);
+    ninth("fn", GGML_TYPE_IQ4_XS, 6144, 2560, 256);
+    ninth("fn", GGML_TYPE_IQ4_XS, 768, 2560, 1);
+    ninth("fn", GGML_TYPE_IQ4_XS, 768, 2560, 4);
+    ninth("fn", GGML_TYPE_IQ4_XS, 768, 2560, 256);
+    ninth("fn", GGML_TYPE_BF16, 10240, 320, 1);
+    ninth("fn", GGML_TYPE_BF16, 10240, 320, 4);
+    ninth("fn", GGML_TYPE_BF16, 10240, 320, 256);
+    ninth("fn", GGML_TYPE_BF16, 320, 10240, 1);
+    ninth("fn", GGML_TYPE_BF16, 320, 10240, 4);
+    ninth("fn", GGML_TYPE_BF16, 320, 10240, 256);
+    ninth("fn", GGML_TYPE_BF16, 10240, 4, 1);
+    ninth("fn", GGML_TYPE_BF16, 10240, 4, 4);
+    ninth("fn", GGML_TYPE_BF16, 10240, 4, 256);
+    ninth("fn", GGML_TYPE_F32, 2560, 512, 1);
+    ninth("fn", GGML_TYPE_F32, 2560, 512, 4);
+    ninth("fn", GGML_TYPE_F32, 2560, 512, 256);
+    ninth("fn", GGML_TYPE_F32, 2560, 1, 1);
+    ninth("fn", GGML_TYPE_F32, 2560, 1, 4);
+    ninth("fn", GGML_TYPE_F32, 2560, 1, 256);
+    ninth("fn", GGML_TYPE_Q2_0, 2560, 640, 1);
+    ninth("fn", GGML_TYPE_Q2_0, 2560, 640, 4);
+    ninth("fn", GGML_TYPE_Q2_0, 2560, 640, 256);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 640, 1);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 640, 4);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 640, 256);
+    ninth("fn", GGML_TYPE_Q2_0, 640, 2560, 1);
+    ninth("fn", GGML_TYPE_Q2_0, 640, 2560, 4);
+    ninth("fn", GGML_TYPE_Q2_0, 640, 2560, 256);
+    ninth_id("fn", GGML_TYPE_Q2_0, 2560, 640, 1, 512, 10, true);
+    ninth_id("fn", GGML_TYPE_Q2_0, 2560, 640, 4, 512, 10, true);
+    ninth_id("fn", GGML_TYPE_Q2_0, 2560, 640, 256, 512, 10, true);
+    ninth_id("fn", GGML_TYPE_Q2_0, 2560, 128, 1, 512, 10, true);
+    ninth_id("fn", GGML_TYPE_Q2_0, 2560, 128, 4, 512, 10, true);
+    ninth_id("fn", GGML_TYPE_Q2_0, 2560, 128, 256, 512, 10, true);
+    ninth_id("fn", GGML_TYPE_Q2_0, 640, 2560, 1, 512, 10, false);
+    ninth_id("fn", GGML_TYPE_Q2_0, 640, 2560, 4, 512, 10, false);
+    ninth_id("fn", GGML_TYPE_Q2_0, 640, 2560, 256, 512, 10, false);
+    ninth_id("fn", GGML_TYPE_Q2_0, 128, 2560, 1, 512, 10, false);
+    ninth_id("fn", GGML_TYPE_Q2_0, 128, 2560, 4, 512, 10, false);
+    ninth_id("fn", GGML_TYPE_Q2_0, 128, 2560, 256, 512, 10, false);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 12288, 1);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 12288, 4);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 12288, 256);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 512, 1);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 512, 4);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 512, 256);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 256, 1);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 256, 4);
+    ninth("fn", GGML_TYPE_Q3_K, 2560, 256, 256);
+    ninth("fn", GGML_TYPE_Q4_K, 2560, 512, 1);
+    ninth("fn", GGML_TYPE_Q4_K, 2560, 512, 4);
+    ninth("fn", GGML_TYPE_Q4_K, 2560, 512, 256);
+    ninth("fn", GGML_TYPE_Q4_K, 2560, 256, 1);
+    ninth("fn", GGML_TYPE_Q4_K, 2560, 256, 4);
+    ninth("fn", GGML_TYPE_Q4_K, 2560, 256, 256);
+    ninth("fn", GGML_TYPE_Q4_K, 6144, 2560, 1);
+    ninth("fn", GGML_TYPE_Q4_K, 6144, 2560, 4);
+    ninth("fn", GGML_TYPE_Q4_K, 6144, 2560, 256);
+    ninth("fn", GGML_TYPE_Q4_K, 3072, 2560, 1);
+    ninth("fn", GGML_TYPE_Q4_K, 3072, 2560, 4);
+    ninth("fn", GGML_TYPE_Q4_K, 3072, 2560, 256);
+    ninth("fn", GGML_TYPE_BF16, 2560, 512, 1);
+    ninth("fn", GGML_TYPE_BF16, 2560, 512, 4);
+    ninth("fn", GGML_TYPE_BF16, 2560, 512, 256);
+    ninth("fn", GGML_TYPE_BF16, 2560, 128, 1);
+    ninth("fn", GGML_TYPE_BF16, 2560, 128, 4);
+    ninth("fn", GGML_TYPE_BF16, 2560, 128, 256);
+    ninth("fn", GGML_TYPE_Q4_0, 640, 2560, 1);
+    ninth("fn", GGML_TYPE_Q4_0, 640, 2560, 4);
+    ninth("fn", GGML_TYPE_Q4_0, 640, 2560, 256);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 8192, 1);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 8192, 4);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 8192, 256);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 1024, 1);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 1024, 4);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 1024, 256);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 512, 1);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 512, 4);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 512, 256);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 4096, 1);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 4096, 4);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 4096, 256);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 256, 1);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 256, 4);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 256, 256);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 32, 1);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 32, 4);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 32, 256);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 4, 1);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 4, 4);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 4, 256);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 2, 1);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 2, 4);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 2, 256);
+    ninth("q36", GGML_TYPE_Q8_0, 4096, 2048, 1);
+    ninth("q36", GGML_TYPE_Q8_0, 4096, 2048, 4);
+    ninth("q36", GGML_TYPE_Q8_0, 4096, 2048, 256);
+    ninth("q36", GGML_TYPE_Q8_0, 512, 2048, 1);
+    ninth("q36", GGML_TYPE_Q8_0, 512, 2048, 4);
+    ninth("q36", GGML_TYPE_Q8_0, 512, 2048, 256);
+    ninth("q36", GGML_TYPE_Q8_0, 256, 2048, 1);
+    ninth("q36", GGML_TYPE_Q8_0, 256, 2048, 4);
+    ninth("q36", GGML_TYPE_Q8_0, 256, 2048, 256);
+    ninth("q36", GGML_TYPE_F32, 2048, 256, 1);
+    ninth("q36", GGML_TYPE_F32, 2048, 256, 4);
+    ninth("q36", GGML_TYPE_F32, 2048, 256, 256);
+    ninth("q36", GGML_TYPE_F32, 2048, 1, 1);
+    ninth("q36", GGML_TYPE_F32, 2048, 1, 4);
+    ninth("q36", GGML_TYPE_F32, 2048, 1, 256);
+    ninth_id("q36", GGML_TYPE_Q4_K, 2048, 512, 1, 256, 8, true);
+    ninth_id("q36", GGML_TYPE_Q4_K, 2048, 512, 4, 256, 8, true);
+    ninth_id("q36", GGML_TYPE_Q4_K, 2048, 512, 256, 256, 8, true);
+    ninth_id("q36", GGML_TYPE_Q4_K, 2048, 256, 1, 256, 8, true);
+    ninth_id("q36", GGML_TYPE_Q4_K, 2048, 256, 4, 256, 8, true);
+    ninth_id("q36", GGML_TYPE_Q4_K, 2048, 256, 256, 256, 8, true);
+    ninth_id("q36", GGML_TYPE_Q4_K, 512, 2048, 1, 256, 8, false);
+    ninth_id("q36", GGML_TYPE_Q4_K, 512, 2048, 4, 256, 8, false);
+    ninth_id("q36", GGML_TYPE_Q4_K, 512, 2048, 256, 256, 8, false);
+    ninth_id("q36", GGML_TYPE_Q4_K, 256, 2048, 1, 256, 8, false);
+    ninth_id("q36", GGML_TYPE_Q4_K, 256, 2048, 4, 256, 8, false);
+    ninth_id("q36", GGML_TYPE_Q4_K, 256, 2048, 256, 256, 8, false);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 2048, 1);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 2048, 4);
+    ninth("q36", GGML_TYPE_Q8_0, 2048, 2048, 256);
+    return test_cases;
+}
+
 static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, const char * params_filter, const char * test_file_path) {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
@@ -18263,6 +18557,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
         case MODE_PERF:
             test_cases = make_test_cases_perf();
             break;
+        }
+        if (mode != MODE_GRAD && getenv("GGML_TEST_NINTH") != nullptr && atoi(getenv("GGML_TEST_NINTH")) != 0) {
+            for (auto & tc : make_test_cases_ninth()) {
+                test_cases.emplace_back(std::move(tc));
+            }
         }
     } else {
         test_cases = make_test_cases_from_file(test_file_path);
