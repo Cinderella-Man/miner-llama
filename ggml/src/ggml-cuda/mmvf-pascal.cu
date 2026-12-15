@@ -204,6 +204,209 @@ static bool mmvfp_aligned(const void * ptr, const size_t al) {
     return (uintptr_t) ptr % al == 0;
 }
 
+// The launch shape of ggml_cuda_mmvf_pascal for p and ncols_dst tokens: G and R, or true for the 32-lane kernels of
+// the one-token order (mul_mat_vec_bf16_pascal_x4p or _x4, R = 4)
+static bool mmvfp_decide(const mmvfp_params & p, const int ncols_dst, int & G, int & R) {
+    const int nsm = mmvfp_nsm_override() > 0 ? mmvfp_nsm_override() : ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+    mmvfp_pick_shape(p.nchunks, p.nrows, ncols_dst, nsm, G, R);
+    if (mmvfp_exact() != 0 && ncols_dst >= 2 && ncols_dst <= 4 && mmvfp_forced_shape()[0] == 0) {
+        int G1 = 0;
+        int R1 = 0;
+        mmvfp_pick_shape(p.nchunks, p.nrows, 1, nsm, G1, R1);
+        // the rule gives this kernel R = 4 (the 32 lanes are kept only for a grid of enough 4-row blocks)
+        if (G1 == 128 && G == 32 && R == 4 && (ncols_dst == 3 || ncols_dst == 4)) {
+            return true;
+        }
+        if (G1 != G) {
+            G = G1;
+            R = R1;
+        }
+    }
+    return false;
+}
+
+// C308 (Q868), GGML_CUDA_GDN_AB: a Gated DeltaNet layer's beta and alpha products (two BF16 matrices of one shape with
+// the same activations) and the gates made from them, in one launch. Blocks [0, nb) compute beta's rows and write
+// sigmoid(beta), blocks [nb, 2 nb) alpha's rows and write softplus(alpha + dt) * a. Each row's sum is
+// mul_mat_vec_bf16_pascal<G, R, T>'s at the G and R that ggml_cuda_mmvf_pascal takes for either product, so the same
+// FMAs in the same order; the gates are ggml-cuda's op_sigmoid, ADD, op_softplus and MUL arithmetic, so the two outputs
+// are the unfused nodes' bit for bit. fault (checks only) adds 1 to every gate.
+template <int G, int R, int T>
+MMVF_PASCAL_BOUNDS
+static __global__ void mul_mat_vec_bf16_pascal_ab(
+        const uint4 * __restrict__ xb, const uint4 * __restrict__ xa, const float4 * __restrict__ y,
+        const float * __restrict__ dt, const float * __restrict__ ssm_a, float * __restrict__ dst_b,
+        float * __restrict__ dst_a, const int nrows, const int nb, const int nchunks, const int stride_row,
+        const int stride_col_y4, const int stride_col_b, const int stride_col_a, const float fault) {
+    constexpr int warp = 32;
+    constexpr int NW   = MMVF_PASCAL_NT / warp;
+    constexpr int GW   = G < warp ? G : warp;     // lanes of a group within one warp
+    constexpr int WPG  = G > warp ? G / warp : 1; // warps per group
+    static_assert(G == 8 || G == 32 || G == 128, "unsupported group size");
+
+    const bool is_a = (int) blockIdx.x >= nb;
+    const int  bx   = is_a ? (int) blockIdx.x - nb : (int) blockIdx.x;
+    const uint4 * x = is_a ? xa : xb;
+
+    const int tid  = threadIdx.x;
+    const int sl   = tid % G;
+    const int lg   = tid % GW;
+    const int row0 = (bx * (MMVF_PASCAL_NT / G) + tid / G) * R;
+
+    const uint4 * xr[R];
+#pragma unroll
+    for (int i = 0; i < R; ++i) {
+        xr[i] = x + (int64_t) min(row0 + i, nrows - 1) * stride_row + sl;
+    }
+    const float4 * yp = y + 2 * sl;
+
+    float acc[T][R];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            acc[t][i] = 0.0f;
+        }
+    }
+
+#pragma unroll 2
+    for (int c = sl; c < nchunks; c += G) {
+        uint4 w[R];
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            w[i] = __ldg(xr[i]);
+            xr[i] += G;
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float4 a = __ldg(yp + t * stride_col_y4);
+            const float4 b = __ldg(yp + t * stride_col_y4 + 1);
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+                acc[t][i] = mmvfp_dot8(w[i], a, b, acc[t][i]);
+            }
+        }
+        yp += 2 * G;
+    }
+
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+#pragma unroll
+            for (int off = GW / 2; off > 0; off >>= 1) {
+                acc[t][i] += __shfl_xor_sync(0xFFFFFFFF, acc[t][i], off, warp);
+            }
+        }
+    }
+
+    if constexpr (WPG > 1) {
+        __shared__ float buf[NW][T * R];
+        const int wid = tid / warp;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+                if ((t * R + i) % GW == lg) {
+                    buf[wid][t * R + i] = acc[t][i];
+                }
+            }
+        }
+        __syncthreads();
+        if (wid % WPG != 0) {
+            return;
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+                if ((t * R + i) % GW == lg) {
+#pragma unroll
+                    for (int k = 1; k < WPG; ++k) {
+                        acc[t][i] += buf[wid + k][t * R + i];
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            const int row = row0 + i;
+            if ((t * R + i) % GW != lg || row >= nrows) {
+                continue;
+            }
+            const float v = acc[t][i];
+            if (is_a) {
+                // ADD (alpha + dt), op_softplus, MUL (by a)
+                const float s  = v + dt[row];
+                const float sp = (s > 20.0f) ? s : log1pf(expf(s));
+                float gate = sp * ssm_a[row];
+                if (fault != 0.0f) {
+                    gate += fault;
+                }
+                dst_a[t * stride_col_a + row] = gate;
+            } else {
+                // op_sigmoid
+                dst_b[t * stride_col_b + row] = 1.0f / (1.0f + expf(-v));
+            }
+        }
+    }
+}
+
+template <int G, int R, int T>
+static void mmvfp_launch_ab(const mmvfp_params & pb, const mmvfp_params & pa, const float * dt, const float * ssm_a,
+                            const float fault, cudaStream_t stream) {
+    const int nb = mmvfp_blocks(pb.nrows, G, R);
+    mul_mat_vec_bf16_pascal_ab<G, R, T><<<2 * nb, MMVF_PASCAL_NT, 0, stream>>>(
+        pb.x, pa.x, pb.y, dt, ssm_a, pb.dst, pa.dst, pb.nrows, nb, pb.nchunks, pb.stride_row, pb.stride_col_y4,
+        pb.stride_col_dst, pa.stride_col_dst, fault);
+}
+
+template <int G, int R>
+static void mmvfp_launch_ab_cols(const mmvfp_params & pb, const mmvfp_params & pa, const float * dt, const float * ssm_a,
+                                 const int ncols_dst, const float fault, cudaStream_t stream) {
+    switch (ncols_dst) {
+        case 1: mmvfp_launch_ab<G, R, 1>(pb, pa, dt, ssm_a, fault, stream); break;
+        case 2: mmvfp_launch_ab<G, R, 2>(pb, pa, dt, ssm_a, fault, stream); break;
+        case 3: mmvfp_launch_ab<G, R, 3>(pb, pa, dt, ssm_a, fault, stream); break;
+        case 4: mmvfp_launch_ab<G, R, 4>(pb, pa, dt, ssm_a, fault, stream); break;
+        case 5: mmvfp_launch_ab<G, R, 5>(pb, pa, dt, ssm_a, fault, stream); break;
+        case 6: mmvfp_launch_ab<G, R, 6>(pb, pa, dt, ssm_a, fault, stream); break;
+        case 7: mmvfp_launch_ab<G, R, 7>(pb, pa, dt, ssm_a, fault, stream); break;
+        case 8: mmvfp_launch_ab<G, R, 8>(pb, pa, dt, ssm_a, fault, stream); break;
+        default: GGML_ABORT("fatal error");
+    }
+}
+
+template <int G>
+static void mmvfp_launch_ab_rows(const mmvfp_params & pb, const mmvfp_params & pa, const float * dt, const float * ssm_a,
+                                 const int R, const int ncols_dst, const float fault, cudaStream_t stream) {
+    switch (R) {
+        case 1: mmvfp_launch_ab_cols<G, 1>(pb, pa, dt, ssm_a, ncols_dst, fault, stream); break;
+        case 2: mmvfp_launch_ab_cols<G, 2>(pb, pa, dt, ssm_a, ncols_dst, fault, stream); break;
+        case 4: mmvfp_launch_ab_cols<G, 4>(pb, pa, dt, ssm_a, ncols_dst, fault, stream); break;
+        case 8: mmvfp_launch_ab_cols<G, 8>(pb, pa, dt, ssm_a, ncols_dst, fault, stream); break;
+        default: GGML_ABORT("fatal error");
+    }
+}
+
+static mmvfp_params mmvfp_params_of(const ggml_tensor * src0, const ggml_tensor * src1, float * dst, const int64_t stride_col_dst) {
+    mmvfp_params p;
+    p.x              = (const uint4  *) src0->data;
+    p.y              = (const float4 *) src1->data;
+    p.bias           = nullptr;
+    p.dst            = dst;
+    p.nrows          = (int) src0->ne[1];
+    p.nchunks        = (int) (src0->ne[0] / 8);
+    p.stride_row     = (int) (src0->nb[1] / 16);
+    p.stride_col_y4  = (int) (src1->nb[1] / 16);
+    p.stride_col_dst = (int) stride_col_dst;
+    return p;
+}
+
 } // namespace
 
 bool ggml_cuda_mmvf_pascal_active(const int cc) {
@@ -262,27 +465,15 @@ bool ggml_cuda_mmvf_pascal(const ggml_tensor * src0, const ggml_tensor * src1, c
     p.stride_col_y4  = (int) (src1->nb[1] / 16);
     p.stride_col_dst = (int) (dst->nb[1] / sizeof(float));
 
-    const int nsm = mmvfp_nsm_override() > 0 ? mmvfp_nsm_override() : ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
     int G = 0;
     int R = 0;
-    mmvfp_pick_shape(p.nchunks, p.nrows, (int) ncols_dst, nsm, G, R);
-    if (mmvfp_exact() != 0 && ncols_dst >= 2 && ncols_dst <= 4 && mmvfp_forced_shape()[0] == 0) {
-        int G1 = 0;
-        int R1 = 0;
-        mmvfp_pick_shape(p.nchunks, p.nrows, 1, nsm, G1, R1);
-        // the rule gives this kernel R = 4 (the 32 lanes are kept only for a grid of enough 4-row blocks)
-        if (G1 == 128 && G == 32 && R == 4 && (ncols_dst == 3 || ncols_dst == 4)) {
-            if (ncols_dst == 3) {
-                mmvfp_launch_x4<4, 3>(p, stream);
-            } else {
-                mmvfp_launch_x4<4, 4>(p, stream);
-            }
-            return true;
+    if (mmvfp_decide(p, (int) ncols_dst, G, R)) {
+        if (ncols_dst == 3) {
+            mmvfp_launch_x4<4, 3>(p, stream);
+        } else {
+            mmvfp_launch_x4<4, 4>(p, stream);
         }
-        if (G1 != G) {
-            G = G1;
-            R = R1;
-        }
+        return true;
     }
     switch (G) {
         case   8: mmvfp_launch_rows<  8>(p, R, (int) ncols_dst, stream); break;
@@ -293,7 +484,52 @@ bool ggml_cuda_mmvf_pascal(const ggml_tensor * src0, const ggml_tensor * src1, c
     return true;
 }
 
+bool ggml_cuda_mmvf_pascal_gdn_ab(const ggml_tensor * mm_b, const ggml_tensor * mm_a, const ggml_tensor * dt,
+                                   const ggml_tensor * ssm_a, ggml_tensor * dst_b, ggml_tensor * dst_a, const bool fault,
+                                   cudaStream_t stream) {
+    const ggml_tensor * wb = mm_b->src[0];
+    const ggml_tensor * wa = mm_a->src[0];
+    const ggml_tensor * x  = mm_b->src[1];
+    if (mm_a->src[1] != x || !ggml_are_same_shape(wb, wa) || wb->nb[1] != wa->nb[1] ||
+            !ggml_cuda_mmvf_pascal_supports(wb, x, mm_b) || !ggml_cuda_mmvf_pascal_supports(wa, x, mm_a)) {
+        return false;
+    }
+    const int64_t nrows = wb->ne[1];
+    const int64_t ncols_dst = x->ne[1];
+    // dt and a: one FP32 value a row; the gates: FP32, a token's rows contiguous, tokens stride_col floats apart
+    if (dt->type != GGML_TYPE_F32 || ssm_a->type != GGML_TYPE_F32 || ggml_nelements(dt) != nrows ||
+            ggml_nelements(ssm_a) != nrows || !ggml_is_contiguous(dt) || !ggml_is_contiguous(ssm_a) ||
+            dst_b->type != GGML_TYPE_F32 || dst_a->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst_b) ||
+            !ggml_is_contiguous(dst_a) || ggml_nelements(dst_b) != nrows * ncols_dst ||
+            ggml_nelements(dst_a) != nrows * ncols_dst) {
+        return false;
+    }
+
+    const mmvfp_params pb = mmvfp_params_of(wb, x, (float *) dst_b->data, nrows);
+    const mmvfp_params pa = mmvfp_params_of(wa, x, (float *) dst_a->data, nrows);
+    int G = 0;
+    int R = 0;
+    if (mmvfp_decide(pb, (int) ncols_dst, G, R)) {
+        return false; // the 32-lane kernels of the one-token order are not fused
+    }
+    const float f = fault ? 1.0f : 0.0f;
+    switch (G) {
+        case   8: mmvfp_launch_ab_rows<  8>(pb, pa, (const float *) dt->data, (const float *) ssm_a->data, R, (int) ncols_dst, f, stream); break;
+        case  32: mmvfp_launch_ab_rows< 32>(pb, pa, (const float *) dt->data, (const float *) ssm_a->data, R, (int) ncols_dst, f, stream); break;
+        case 128: mmvfp_launch_ab_rows<128>(pb, pa, (const float *) dt->data, (const float *) ssm_a->data, R, (int) ncols_dst, f, stream); break;
+        default:  GGML_ABORT("fatal error");
+    }
+    return true;
+}
+
 #else
+
+bool ggml_cuda_mmvf_pascal_gdn_ab(const ggml_tensor * mm_b, const ggml_tensor * mm_a, const ggml_tensor * dt,
+                                   const ggml_tensor * ssm_a, ggml_tensor * dst_b, ggml_tensor * dst_a, const bool fault,
+                                   cudaStream_t stream) {
+    GGML_UNUSED_VARS(mm_b, mm_a, dt, ssm_a, dst_b, dst_a, fault, stream);
+    return false;
+}
 
 bool ggml_cuda_mmvf_pascal_active(const int cc) {
     GGML_UNUSED(cc);
