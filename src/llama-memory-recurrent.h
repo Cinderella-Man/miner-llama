@@ -191,11 +191,15 @@ private:
     size_t size_s_bytes() const;
     size_t size_p_bytes() const;
 
-    void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
+    // rollback (LLAMA_STATE_SEQ_FLAGS_ROLLBACK, C624): the last micro-batch's rollback travels with the state, its rs_max
+    // in the meta and, without rs_replay, the rows of the K rollback groups 1..n_rs_seq after the data (cell_ranges_base:
+    // the cells' rows in group 0, which those groups shift by g*size)
+    void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1, bool rollback = false) const;
+    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
+                          const std::vector<std::pair<uint32_t, uint32_t>> * cell_ranges_base = nullptr, uint32_t n_rb = 0) const;
 
-    bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
-    bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
+    bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1, bool rollback = false);
+    bool state_read_data(llama_io_read_i & io, uint32_t cell_count, bool rollback = false);
 
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
 };

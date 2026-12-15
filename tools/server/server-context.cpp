@@ -80,6 +80,44 @@ static std::string server_keepalive_counts() {
     return counts(buf, sizeof(buf)) > 0 ? std::string(buf) : std::string();
 }
 
+// C624 (Q1109): LLAMA_SPEC_LOOKAHEAD=1 starts the next draft window early, on the guess that the verify window's n drafts
+// (--spec-draft-n-max) and its bonus token are all accepted. The MTP draft chains on to 2 n + 1 tokens; a step whose
+// chain is sure enough (the drafter's probability of its first n + 1 tokens at least LLAMA_SPEC_LOOKAHEAD_FLOOR,
+// default 0.2) verifies all of them in one call cut into two micro-batches of n + 1 tokens, so that the second window
+// runs on the first cards while the first is still on the last ones (a call's micro-batches pipeline across a layer
+// split). The recurrent state after the first micro-batch is stored on the cards inside the call (C217's in-call fill,
+// with the rollback rows: LLAMA_STATE_SEQ_FLAGS_ROLLBACK). When the guess fails (n or fewer drafts accepted) that store
+// is restored and the first window is rolled back as usual, so the second window is dropped without a replay pass.
+// Other steps verify the first n drafts as before. Exact: a guessed step verifies a longer draft. Needs draft-mtp, one
+// slot (-np 1) and a target with rollback snapshots; LLAMA_VERIFY_PREPARE stays unused while it is on. Unset, empty or
+// 0 is off, and then nothing below changes what the server does
+struct server_spec_lookahead {
+    bool  on    = false;
+    float floor = 0.2f;
+
+    static const server_spec_lookahead & get() {
+        static const server_spec_lookahead v = [] {
+            server_spec_lookahead r;
+            const char * e = getenv("LLAMA_SPEC_LOOKAHEAD");
+            r.on = e != nullptr && atoi(e) != 0;
+            if (const char * f = getenv("LLAMA_SPEC_LOOKAHEAD_FLOOR"); f != nullptr && *f != '\0') {
+                r.floor = std::strtof(f, nullptr);
+            }
+            return r;
+        }();
+        return v;
+    }
+
+    // the longest draft of a step: the window's n drafts, the guessed bonus token and the next window's n drafts
+    static int32_t n_chain(int32_t n) {
+        return 2*n + 1;
+    }
+};
+
+// C624: the store the lookahead fills inside its call (apart from the context checkpoints' and --spec-ckpt-vram's)
+static constexpr int32_t               SERVER_LA_STORE = (1 << 20) + 1;
+static constexpr llama_state_seq_flags SERVER_LA_FLAGS = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ROLLBACK;
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -94,8 +132,14 @@ static common_speculative_output_limits server_output_limits(const common_params
         return { params.n_batch, 1 };
     }
 
+    // C624: a lookahead step reads the outputs of the whole chain
+    int32_t n_max_spec = common_speculative_n_max(&params.speculative);
+    if (server_spec_lookahead::get().on && n_max_spec > 0) {
+        n_max_spec = server_spec_lookahead::n_chain(n_max_spec);
+    }
+
     auto result = common_speculative_get_output_limits(
-            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+            params.n_batch, params.n_parallel, n_max_spec);
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
@@ -701,6 +745,12 @@ struct server_slot {
     // speed-up (kept across tasks), the drafted step waiting for its accepted length, and the steps of this task by
     // the drafted tokens kept
     std::vector<float> spec_draft_p;
+
+    // C624 (LLAMA_SPEC_LOOKAHEAD): this step's draft holds a guessed second window, verified in the same call; the
+    // slot's store has its buffers on the cards (allocated before its first guess)
+    bool la_armed    = false;
+    bool la_store_ok = false;
+
     common_spec_adapt_state spec_adapt_state;
     common_spec_adapt_online spec_adapt_online; // C815: the rule the drafter takes while drafting, with this step's S
     struct {
@@ -1384,6 +1434,12 @@ struct server_slot {
                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
             SLT_TRC(*this,
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
+        }
+
+        if (server_spec_lookahead::get().on && n_draft_total > 0) {
+            SLT_INF(*this, "lookahead = %llu second windows of %d steps, %llu held, %llu dropped (floor %.3f)\n",
+                    (unsigned long long) stats.n_la_started, n_draft_verif_steps, (unsigned long long) stats.n_la_held,
+                    (unsigned long long) stats.n_la_dropped, server_spec_lookahead::get().floor);
         }
 
         if (server_spec_adapt::on() && !spec_adapt_hist.empty()) {
@@ -2210,6 +2266,12 @@ public:
     // C738 (LLAMA_VERIFY_PREPARE=1, or 2 to also upload card 0's inputs): a step's verify pass prepared on ctx_tgt while
     // draft-mtp's last drafting pass runs (verify_prepare_last_pass); the step's decode submits it. Off by default
     int          verify_prepare = 0;
+
+    // C624 (LLAMA_SPEC_LOOKAHEAD, server_spec_lookahead): on once load_model has checked what it needs (off again if
+    // the cards cannot hold its store); la_w is the verify window's drafts (--spec-draft-n-max), set while the drafter
+    // chains on
+    bool    la_on = false;
+    int32_t la_w  = 0;
     int          vprep_slot     = -1; // the slot whose verify pass is prepared in this step, -1: none
     int32_t      vprep_n_draft  = 0;  // the draft size it was prepared for
     uint64_t     vprep_n_calls  = 0;  // last drafting passes reported
@@ -2775,10 +2837,50 @@ private:
             slots.emplace_back();
         }
 
+        // C624: with LLAMA_SPEC_LOOKAHEAD the drafter chains on past the window (2 n + 1 tokens); the target keeps the
+        // window's rollback snapshots (n_rs_seq = n)
+        common_params_speculative params_spec = params_base.speculative;
+        la_on = false;
+        la_w  = 0;
+        if (server_spec_lookahead::get().on) {
+            const bool mtp = std::find(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                                       COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
+            const int32_t w = params_base.speculative.draft.n_max;
+            // the DSV4 cache keeps its own rollback, which a stored state does not carry (LLAMA_STATE_SEQ_FLAGS_ROLLBACK)
+            char arch[64] = {};
+            llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+            const bool dsv4 = strcmp(arch, "deepseek4") == 0 || strcmp(arch, "deepseek41") == 0;
+            // the list starts with COMMON_SPECULATIVE_TYPE_NONE and --spec-type appends to it
+            const bool other_types = std::any_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                [](common_speculative_type t) { return t != COMMON_SPECULATIVE_TYPE_NONE && t != COMMON_SPECULATIVE_TYPE_DRAFT_MTP; });
+            const char * why =
+                dsv4                                           ? "the DSV4 cache's rollback does not travel with a stored state" :
+                !mtp                                           ? "it needs the MTP draft (--spec-type draft-mtp)" :
+                other_types                                    ? "it needs the MTP draft alone" :
+                params_base.n_parallel != 1                    ? "it needs one slot (-np 1)" :
+                w < 1                                          ? "it needs --spec-draft-n-max 1 or more" :
+                ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART
+                                                               ? "the target cannot roll back a window" :
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && llama_n_rs_seq(ctx_tgt) < (uint32_t) w
+                                                               ? "the target keeps fewer rollback snapshots than the window" :
+                params_base.speculative.has_synth()            ? "synthetic acceptance replaces verification" : nullptr;
+            if (why != nullptr) {
+                SRV_WRN("LLAMA_SPEC_LOOKAHEAD: off, %s\n", why);
+            } else {
+                la_on = true;
+                la_w  = w;
+                params_spec.draft.n_max = server_spec_lookahead::n_chain(w);
+                SRV_INF("LLAMA_SPEC_LOOKAHEAD: a step whose first %d drafted tokens have a chain probability of %.3f or "
+                        "more also verifies the next window's %d (the draft chains on to %d tokens); one call, cut after %d "
+                        "tokens, where the state is stored on the cards%s\n", w + 1, server_spec_lookahead::get().floor, w,
+                        params_spec.draft.n_max, w + 1, verify_prepare > 0 ? "; LLAMA_VERIFY_PREPARE is not used" : "");
+            }
+        }
+
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
-                spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
+                spec.reset(common_speculative_init(params_spec, params_base.n_parallel));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
                 if (params_base.speculative.has_synth()) {
@@ -6515,6 +6617,7 @@ private:
 
                         const bool spec_adapt = server_spec_adapt::on();
                         slot.spec_draft_p.clear();
+                        slot.la_armed = false;
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
@@ -6527,7 +6630,7 @@ private:
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                             /* .info     = */ spec_dump ? &slot.spec_info : nullptr,
-                            /* .result_p = */ spec_adapt ? &slot.spec_draft_p : nullptr,
+                            /* .result_p = */ (spec_adapt || la_on) ? &slot.spec_draft_p : nullptr,
                         };
 
                         // C815: the rule taken while drafting, with the S that spec_adapt_choose will use for this draft
@@ -6539,8 +6642,9 @@ private:
                             common_speculative_get_draft_params(spec.get(), slot.id).adapt = &slot.spec_adapt_online;
                         }
 
-                        // C738: the verify pass prepared while the last drafting pass runs
-                        if (verify_prepare > 0) {
+                        // C738: the verify pass prepared while the last drafting pass runs (C624: not while the
+                        // lookahead decides the draft's length after drafting)
+                        if (verify_prepare > 0 && la_w == 0) {
                             server_slot * ps = &slot;
                             common_speculative_get_draft_params(spec.get(), slot.id).last_pass = [this, ps]() {
                                 verify_prepare_last_pass(*ps);
@@ -6586,6 +6690,47 @@ private:
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
 
+            // C624 (LLAMA_SPEC_LOOKAHEAD): the whole chain when the drafter is sure enough of the window and the guessed
+            // bonus token, else the window's drafts alone, as without the switch (la_w stays set if the switch goes off
+            // later, while the drafter still chains on)
+            if (la_w > 0) {
+                const size_t w = (size_t) la_w;
+                slot.la_armed = false;
+                double p_chain = -1.0;
+                if (draft.size() == (size_t) server_spec_lookahead::n_chain(la_w) && slot.spec_draft_p.size() > w) {
+                    p_chain = 1.0;
+                    for (size_t i = 0; i <= w; ++i) {
+                        p_chain *= slot.spec_draft_p[i];
+                    }
+                    slot.la_armed = la_on && p_chain >= (double) server_spec_lookahead::get().floor;
+                }
+                // the store's buffers before the first guess, filled with the state now (nothing waits): a miss must
+                // find them, so the switch goes off if the cards cannot hold them
+                if (slot.la_armed && !slot.la_store_ok && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                    std::vector<uint8_t> blob(llama_state_seq_get_size_ext(ctx_tgt, slot.id, SERVER_LA_FLAGS | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
+                    slot.la_store_ok = !blob.empty() &&
+                        llama_state_seq_get_data_store_nowait(ctx_tgt, blob.data(), blob.size(), slot.id, SERVER_LA_STORE, SERVER_LA_FLAGS) == blob.size();
+                    if (!slot.la_store_ok) {
+                        SLT_WRN(slot, "%s", "LLAMA_SPEC_LOOKAHEAD: off, the cards cannot hold the store of the state after a window\n");
+                        la_on = false;
+                        slot.la_armed = false;
+                    } else {
+                        SLT_INF(slot, "LLAMA_SPEC_LOOKAHEAD: the store of the state after a window holds %zu bytes of its own besides the rows\n", blob.size());
+                    }
+                }
+                SLT_DBG(slot, "lookahead: %zu drafted, chain probability %.4f: %s\n", draft.size(), p_chain,
+                        slot.la_armed ? "guess" : "the window alone");
+                if (!slot.la_armed && draft.size() > w) {
+                    draft.resize(w);
+                }
+                if (slot.spec_draft_q.size() > draft.size()) {
+                    slot.spec_draft_q.resize(draft.size());
+                }
+                if (slot.spec_draft_p.size() > draft.size()) {
+                    slot.spec_draft_p.resize(draft.size());
+                }
+            }
+
             // LLAMA_SPEC_ADAPT: verify only the prefix of the draft that pays (or record it, with the switch off)
             if (server_spec_adapt::on()) {
                 spec_adapt_choose(slot);
@@ -6622,9 +6767,10 @@ private:
             }
 
             if (!draft.empty()) {
-                const bool use_ckpt_tgt =
+                // C624: a guessed step's rollback beyond the snapshots is the store its call fills
+                const bool use_ckpt_tgt = !slot.la_armed && (
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt)));
 
                 const bool use_ckpt_dft =
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
@@ -7690,6 +7836,22 @@ private:
             ckpt_incall_begin(off, batch.view.size(), incall_view_cuts, incall_dft_fills);
         }
 
+        // C624 (LLAMA_SPEC_LOOKAHEAD): a guessed step's call is cut after the first window, where the state is stored on
+        // the cards with its rollback rows (a recurrent target; with attention alone the rollback needs no store)
+        if (la_on && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+            for (auto & slot : slots) {
+                if (!slot.la_armed || slot.spec_i_batch.empty()) {
+                    continue;
+                }
+                const int32_t i0 = slot.spec_i_batch.front() - off;
+                const int32_t i1 = slot.spec_i_batch.back()  - off;
+                if (i0 < 0 || i1 >= (int32_t) batch.view.size()) {
+                    GGML_ABORT("C624: slot %d's guessed step does not fit in one call\n", slot.id);
+                }
+                llama_state_seq_store_at(ctx_tgt, slot.id, SERVER_LA_STORE, (uint32_t) (i0 + la_w + 1), SERVER_LA_FLAGS);
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -8026,10 +8188,37 @@ private:
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
+                // C624 (LLAMA_SPEC_LOOKAHEAD): the guess held when more than the first window's drafts were accepted (the
+                // bonus token was the guessed one); otherwise the state after the first window comes back from the store
+                // its call filled, and the rollback below drops the rest of the first window and the whole second one
+                const bool la_step = slot.la_armed;
+                if (la_step) {
+                    slot.la_armed = false;
+                    slot.stats.n_la_started++;
+                    if (accepted.size() - 1 > (size_t) la_w) {
+                        slot.stats.n_la_held++;
+                    } else {
+                        slot.stats.n_la_dropped++;
+                        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                            const size_t n_blob = llama_state_seq_store_at_get(ctx_tgt, nullptr, 0, slot.id, SERVER_LA_STORE, nullptr, nullptr);
+                            std::vector<uint8_t> blob(n_blob);
+                            if (n_blob == 0 ||
+                                llama_state_seq_store_at_get(ctx_tgt, blob.data(), n_blob, slot.id, SERVER_LA_STORE, nullptr, nullptr) != n_blob ||
+                                llama_state_seq_set_data_store(ctx_tgt, blob.data(), n_blob, slot.id, SERVER_LA_STORE, SERVER_LA_FLAGS) != n_blob) {
+                                GGML_ABORT("C624: slot %d's state after its first window could not be restored\n", slot.id);
+                            }
+                        }
+                    }
+                    if (trace > 0) {
+                        SLT_INF(slot, "lookahead: accepted %zu of %zu, the guess %s\n", accepted.size() - 1, n_draft,
+                                accepted.size() - 1 > (size_t) la_w ? "held" : "dropped");
+                    }
+                }
+
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
+                const bool use_ckpt_tgt = !la_step && (
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt)));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -8263,6 +8452,10 @@ private:
         metrics.n_draft_tokens      += slot.stats.n_draft_tokens;
         metrics.n_draft_accepted    += slot.stats.n_draft_accepted;
         metrics.n_draft_verif_steps += slot.stats.n_draft_verif_steps;
+
+        metrics.n_la_started += slot.stats.n_la_started;
+        metrics.n_la_held    += slot.stats.n_la_held;
+        metrics.n_la_dropped += slot.stats.n_la_dropped;
 
         auto & dst = metrics.n_accepted_per_pos;
         const auto & src = slot.n_accepted_per_pos;

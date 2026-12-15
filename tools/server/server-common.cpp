@@ -164,6 +164,14 @@ json server_slot_stats::to_json() const {
         base["draft_n_accepted"] = n_draft_accepted;
     }
 
+    // C624 (LLAMA_SPEC_LOOKAHEAD): only with the switch on and a guess made
+    if (n_la_started > 0) {
+        base["draft_steps"]       = n_draft_verif_steps;
+        base["lookahead_n"]       = n_la_started;
+        base["lookahead_held"]    = n_la_held;
+        base["lookahead_dropped"] = n_la_dropped;
+    }
+
     if (smpl_grammar) {
         base["sampled_on_device"]  = smpl_device;
         base["grammar_n"]          = smpl_constrained;

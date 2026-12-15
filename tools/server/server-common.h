@@ -461,6 +461,12 @@ struct server_slot_stats {
     uint64_t n_draft_accepted    = 0;
     uint64_t n_draft_verif_steps = 0;
 
+    // C624 (LLAMA_SPEC_LOOKAHEAD): steps that verified a second window on the guess that the first is accepted whole,
+    // and how many of those guesses held (the second window kept) and were dropped (the first window's state restored)
+    uint64_t n_la_started = 0;
+    uint64_t n_la_held    = 0;
+    uint64_t n_la_dropped = 0;
+
     // how the request's tokens were sampled (common_sampler_stats), reported for requests with a grammar
     bool     smpl_grammar     = false;
     int32_t  smpl_device      = 0; // drawn by the backend sampler
@@ -585,6 +591,11 @@ struct server_metrics {
     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted
     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
     std::vector<uint64_t> n_accepted_per_pos; // Accepted tokens per draft position
+
+    // C624 (LLAMA_SPEC_LOOKAHEAD): second windows started on a guess, kept, dropped
+    uint64_t n_la_started = 0;
+    uint64_t n_la_held    = 0;
+    uint64_t n_la_dropped = 0;
 
     void init() {
         t_start = ggml_time_us();

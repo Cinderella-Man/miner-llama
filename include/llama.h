@@ -956,6 +956,12 @@ extern "C" {
 // after a point before the state's end still has a complete window before that point.
 #define LLAMA_STATE_SEQ_FLAGS_SWA_RING 4
 
+// C624: a recurrent state keeps the rollback of the micro-batch that wrote it: restored, it can still be rolled back
+// inside that micro-batch (llama_memory_seq_rm), as before the save. Without rs replay (LLAMA_RS_REPLAY unset) the
+// state's n_rs_seq rollback rows are saved with it; with it, the pending tokens already are. A lookahead window's miss
+// restores the state after the verify window this way, then drops the verify window's rejected tokens
+#define LLAMA_STATE_SEQ_FLAGS_ROLLBACK 8
+
     typedef uint32_t llama_state_seq_flags;
 
     LLAMA_API size_t llama_state_seq_get_size_ext(
