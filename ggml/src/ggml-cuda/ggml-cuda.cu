@@ -4500,16 +4500,15 @@ static int32_t ggml_cuda_tensor_use_count(const ggml_cgraph * cgraph, const ggml
 // snapshot cpy must fuse too (the gdn then writes its state in place) and the ubatch must hold one sequence with no
 // extra states, so the one row read is the only row any block writes besides its own. Returns the get_rows' index,
 // or -1. Graph shape (llm_graph_context::build_rs, then a reshape): gdn.src[5] -> reshape/view at offset 0 -> get_rows.
+// Upstream's replay form (#31669, LLAMA_RS_REPLAY=1: src[6..9] the pending inputs) reads its state the same way: a
+// block reads its shard, replays the pending tokens, then writes the state after them (or the final one) over it
+// (C1119: test_gated_delta_net_state_rows_replay).
 static constexpr int ggml_cuda_gdn_gather_window = 256; // most nodes between the gather and the gdn
 static int ggml_cuda_try_gdn_state_gather_fusion(
         const ggml_cgraph * cgraph, int gdn_idx, ggml_cuda_gated_delta_net_state_rows & rows) {
     static const bool concurrent = ggml_cuda_env_int("GGML_CUDA_GRAPH_OPT", 0) == 1;
     const ggml_tensor * gdn = cgraph->nodes[gdn_idx];
     if (!ggml_cuda_gdn_fuse_enabled() || concurrent || gdn->op != GGML_OP_GATED_DELTA_NET) {
-        return -1;
-    }
-    // not with upstream's replay (#31669, LLAMA_RS_REPLAY=1): the in-place read is checked on the snapshot form only
-    if (gdn->src[6] != nullptr) {
         return -1;
     }
     {
