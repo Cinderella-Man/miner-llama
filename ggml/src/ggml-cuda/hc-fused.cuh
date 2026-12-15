@@ -19,5 +19,6 @@
 
 bool ggml_cuda_hc_fused_enabled(int cc);
 
-// Tries the fusion at node i; returns the number of nodes after i that it replaced (0: nothing fused).
+// Tries the fusion at node i; returns the number of nodes after i that it replaced (0: nothing fused). The caller
+// checks that no concurrent streams are in use.
 int ggml_cuda_hc_fused_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);

@@ -702,8 +702,7 @@ int ggml_cuda_hc_fused_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * 
     if (node->op != GGML_OP_UNARY && node->op != GGML_OP_RMS_NORM) {
         return 0;
     }
-    if (!ggml_cuda_hc_fused_enabled(ggml_cuda_info().devices[ctx.device].cc) ||
-            !ctx.stream_context().concurrent_events.empty()) {
+    if (!ggml_cuda_hc_fused_enabled(ggml_cuda_info().devices[ctx.device].cc)) {
         return 0;
     }
 

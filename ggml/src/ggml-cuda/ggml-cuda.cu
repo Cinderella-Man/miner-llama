@@ -5976,7 +5976,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     // qwen4exp's hyper-connection read in two kernels, the previous half's write folded in (GGML_CUDA_HC_FUSED, C21)
-    if (node->op == GGML_OP_UNARY || node->op == GGML_OP_RMS_NORM) {
+    if ((node->op == GGML_OP_UNARY || node->op == GGML_OP_RMS_NORM) && cuda_ctx->stream_context().concurrent_events.empty()) {
         const int n_hc = ggml_cuda_hc_fused_try(*cuda_ctx, cgraph, i);
         if (n_hc > 0) {
             return n_hc;
