@@ -1613,6 +1613,18 @@ std::string server_task_result_metrics::to_metrics() {
             "spec_decode_num_drafts_total",
             "Speculative: Total speculative decoding verification steps",
             (double) metrics.n_draft_verif_steps
+        }, {
+            "spec_lookahead_windows_total",
+            "Speculative (LLAMA_SPEC_LOOKAHEAD): second windows verified on the guess that the first is accepted whole",
+            (double) metrics.n_la_started
+        }, {
+            "spec_lookahead_held_total",
+            "Speculative (LLAMA_SPEC_LOOKAHEAD): second windows whose guess held",
+            (double) metrics.n_la_held
+        }, {
+            "spec_lookahead_dropped_total",
+            "Speculative (LLAMA_SPEC_LOOKAHEAD): second windows dropped (the first window's state restored)",
+            (double) metrics.n_la_dropped
         },
     };
 
