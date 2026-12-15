@@ -33,6 +33,17 @@ static bool qwen4exp_mtp_embd_first() {
     return enabled;
 }
 
+// GGML_CUDA_HC_FUSED (C21, Q439): a file with a separate inject matrix gets its inject product right after the
+// hyper-connection norm, and each read's nodes are kept together, so that the CUDA backend can run the read as two
+// kernels; the same nodes and values, only their order. The CUDA side reads the same variable (ggml-cuda/hc-fused.cu)
+static bool qwen4exp_hc_fused_order() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_HC_FUSED");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
     if (value == 0) {
@@ -411,6 +422,11 @@ llama_model_qwen4exp::graph::build_hc_mix(
         inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
         cb(inject, "hc_inject", il);
     } else {
+        if (w_inject && il >= 0 && qwen4exp_hc_fused_order()) {
+            inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
+            cb(inject, "hc_inject", il);
+            ggml_build_forward_expand(gf, inject);
+        }
         lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
     }
     lo = ggml_silu(ctx0, lo);
@@ -441,8 +457,11 @@ llama_model_qwen4exp::graph::build_hc_mix(
         mixed = ggml_scale(ctx0, mixed, 1.0f / (float) hc);
     }
     cb(mixed, "hc_mixed", il);
+    if (il >= 0 && qwen4exp_hc_fused_order()) {
+        ggml_build_forward_expand(gf, mixed);
+    }
 
-    if (!w_down_inject && w_inject) {
+    if (!w_down_inject && w_inject && !inject) {
         inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
         cb(inject, "hc_inject", il);
     }
