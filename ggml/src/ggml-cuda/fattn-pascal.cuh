@@ -1,6 +1,13 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "quantize-types.cuh"
 
 // One-token decode attention for compute capability 6.1 (Pascal with dp4a, the 5-SM P106-090): FLASH_ATTN_EXT with an
 // F32 query of head size 128, F16 K and V, 8 query heads per KV head, an F16 mask and optional sinks, as Flint decodes.

@@ -1,6 +1,14 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "quantize-types.cuh"
+#include "mm.cuh"
 
 // Q2_0 MUL_MAT_ID of 2 to 8 tokens tuned for compute capability 6.1: the routed experts of a k-token pass of
 // Qwen3.8-Flash-Next (a speculative verify, pipelined guesses), where the k tokens pick 10 of 512 experts each. Each

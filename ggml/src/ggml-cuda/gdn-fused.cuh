@@ -1,6 +1,13 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "quantize-types.cuh"
 
 // Gated DeltaNet launches that replace short chains of ops (C20, Q438; ports of Strata's gdn_conv_l2_kernel and
 // gdn_step_norm_kernel, MIT): the conv window as one op, and the gated output norm as one fusion.

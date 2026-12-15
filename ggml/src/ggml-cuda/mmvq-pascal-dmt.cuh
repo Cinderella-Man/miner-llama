@@ -1,6 +1,13 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "quantize-types.cuh"
 
 // Plain IQ4_XS and Q4_K products of 2 to 8 tokens (MUL_MAT, no fusion) on compute capability 6.1 that read and decode
 // each weight once for all tokens and give every token, bit for bit, the sums of the one-token Pascal kernel

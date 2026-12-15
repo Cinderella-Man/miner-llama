@@ -1,6 +1,13 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "quantize-types.cuh"
 
 // GGML_CUDA_HC_FUSED (C21, Q439): Flash-Next's (qwen4exp's) hyper-connection read in two kernels, with the previous
 // half's write folded in. The chain it replaces, as qwen4exp builds it with the fused DSV4 HC ops:

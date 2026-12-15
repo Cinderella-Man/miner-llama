@@ -1,6 +1,13 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "quantize-types.cuh"
 
 // Prompt-size attention for compute capability 6.1 (Pascal with dp4a, the 5-SM P106-090): FLASH_ATTN_EXT with an F32
 // query of head size 128 or 256, 8 query heads per KV head (or a multiple of 8), F16 or Q8_0 K and V, an F16 mask and

@@ -353,7 +353,7 @@ static __global__ void mul_mat_vec_iq2_xs_pascal_mtok_fast(const args p, const g
     const int64_t xoff     = sample_x*p.sample_bytes_x + channel_x*p.channel_bytes_x;
     const char *  xu       = (shared_expert ? (const char *) fusion.shared_up : p.vx) + xoff;
     const char *  xg       = gate ? (const char *) (shared_expert ? fusion.shared_gate : fusion.gate) + xoff : nullptr;
-    float       * dst      = shared_expert ? fusion.shared_dst : p.dst;
+    float       * dst      = shared_expert ? (float *) fusion.shared_dst : p.dst;
     const int64_t bias_off = sample_dst*p.stride_sample_dst + channel_x*p.stride_channel_dst;
     rows_nt<gate, 1, NTM>(nt, p, fusion, xu, xg, (const uint32_t *) tab, act, doff, dst, bias_off);
 }

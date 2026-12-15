@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 // the kernels ggml_cuda_op_top_k runs for a call (top-k.cu, top_k_pick)
 enum ggml_cuda_top_k_path {

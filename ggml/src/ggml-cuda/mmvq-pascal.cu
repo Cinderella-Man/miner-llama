@@ -406,7 +406,7 @@ static __device__ __forceinline__ void mmvqp_rows_1t(const mmvqp_args & p, const
         }
     }
 
-    float * dst = (shared_expert ? fusion.shared_dst : p.dst) + sample_dst*p.stride_sample_dst + channel_dst*p.stride_channel_dst;
+    float * dst = (shared_expert ? (float *) fusion.shared_dst : p.dst) + sample_dst*p.stride_sample_dst + channel_dst*p.stride_channel_dst;
     [[maybe_unused]] const int64_t bias_off = sample_dst*p.stride_sample_dst + (p.ids ? channel_x : channel_dst)*p.stride_channel_dst;
 #pragma unroll
     for (int i = 0; i < R; ++i) {
@@ -745,7 +745,7 @@ static __global__ void mul_mat_vec_q_pascal_mc(const mmvqp_args_mc p, const ggml
         }
     }
 
-    float * dst = shared_expert ? fusion.shared_dst : p.dst;
+    float * dst = shared_expert ? (float *) fusion.shared_dst : p.dst;
     [[maybe_unused]] const int64_t bias_off = sample_dst*p.stride_sample_dst + channel_bias*p.stride_channel_dst;
 #pragma unroll
     for (int j = 0; j < NC; ++j) {
@@ -957,7 +957,7 @@ static __global__ void mul_mat_vec_q_pascal_mt(const mmvqp_args_mt p, const ggml
         xm[1] = (const char *) (shared_expert ? fusion.shared_gate : fusion.gate) + xoff;
     }
     char * smw = (char *) sm[staged ? threadIdx.y : 0] + (staged ? grp * R * MS * WB << lpr_log2 : 0);
-    float * dst = shared_expert ? fusion.shared_dst : p.dst;
+    float * dst = shared_expert ? (float *) fusion.shared_dst : p.dst;
     const int64_t bias_off = sample_dst*p.stride_sample_dst + channel_bias*p.stride_channel_dst;
 
     // the token count as a constant, so that no token's loads and products wait behind a test of the count

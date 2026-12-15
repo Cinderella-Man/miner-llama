@@ -204,11 +204,11 @@ __constant__ float ftp_fault_scale_dev = FTP_FAULT_SCALE_DEFAULT; // the output'
 template <int D, ggml_type type_K, ggml_type type_V, bool split, bool lds, bool kdp = false>
 __launch_bounds__(FTP_NTHREADS, FTP_MIN_BLOCKS)
 static __global__ void flash_attn_tile_pascal(
-        const char * Q_ptr,
+        const float2 * Q_ptr_f2,
         const char * K_ptr,
         const char * V_ptr,
-        const char * mask_ptr,
-        const char * sinks_ptr,
+        const half * mask_ptr_h,
+        const float * sinks_ptr_f,
         const int  * KV_max_ptr,
         const int  * KV_rows_ptr,
         float      * dst_ptr,
@@ -220,12 +220,25 @@ static __global__ void flash_attn_tile_pascal(
         const uint32_t n_head_log2,
         const float logit_softcap,
         const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
-                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
+                            const int32_t s01,  const int32_t s02,  const int32_t s03,
         const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int64_t nb32, const int64_t nb33) {
+                            const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_bias_indexed bias) {
+    // the body reads char pointers and byte strides, as before upstream's typed Q, mask and sinks (#32901); the K and V
+    // strides stay in bytes (the launches pass char as their stride type)
+    const char * Q_ptr     = (const char *) Q_ptr_f2;
+    const char * mask_ptr  = (const char *) mask_ptr_h;
+    const char * sinks_ptr = (const char *) sinks_ptr_f;
+    const int32_t nb01 = s01*int32_t(sizeof(float2));
+    const int32_t nb02 = s02*int32_t(sizeof(float2));
+    const int32_t nb03 = s03*int32_t(sizeof(float2));
+    const int32_t nb31 = s31*int32_t(sizeof(half));
+    const int64_t nb32 = s32*int64_t(sizeof(half));
+    const int64_t nb33 = s33*int64_t(sizeof(half));
+    GGML_UNUSED(bias);
 #ifdef FLASH_ATTN_AVAILABLE
     // max_bias and logit_softcap are 0 and there are no kv rows (checked on the host); the other unused sizes follow
     // from Q, K and the mask
@@ -699,11 +712,11 @@ static __device__ __forceinline__ void fdp_load(fdp_piece & p, const char * row,
 template <int D>
 __launch_bounds__(FDP_NWARPS*WARP_SIZE, 3)
 static __global__ void flash_attn_dec_pascal(
-        const char * Q_ptr,
+        const float2 * Q_ptr_f2,
         const char * K_ptr,
         const char * V_ptr,
-        const char * mask_ptr,
-        const char * sinks_ptr,
+        const half * mask_ptr_h,
+        const float * sinks_ptr_f,
         const int  * KV_max_ptr,
         const int  * KV_rows_ptr,
         float      * dst_ptr,
@@ -715,12 +728,25 @@ static __global__ void flash_attn_dec_pascal(
         const uint32_t n_head_log2,
         const float logit_softcap,
         const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
-                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
+                            const int32_t s01,  const int32_t s02,  const int32_t s03,
         const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int64_t nb32, const int64_t nb33) {
+                            const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_bias_indexed bias) {
+    // the body reads char pointers and byte strides, as before upstream's typed Q, mask and sinks (#32901); the K and V
+    // strides stay in bytes (the launches pass char as their stride type)
+    const char * Q_ptr     = (const char *) Q_ptr_f2;
+    const char * mask_ptr  = (const char *) mask_ptr_h;
+    const char * sinks_ptr = (const char *) sinks_ptr_f;
+    const int32_t nb01 = s01*int32_t(sizeof(float2));
+    const int32_t nb02 = s02*int32_t(sizeof(float2));
+    const int32_t nb03 = s03*int32_t(sizeof(float2));
+    const int32_t nb31 = s31*int32_t(sizeof(half));
+    const int64_t nb32 = s32*int64_t(sizeof(half));
+    const int64_t nb33 = s33*int64_t(sizeof(half));
+    GGML_UNUSED(bias);
 #ifdef FLASH_ATTN_AVAILABLE
     // no sinks, max_bias, softcap or kv rows (checked on the host)
     GGML_UNUSED_VARS(sinks_ptr, KV_rows_ptr, max_bias, m0, m1, n_head_log2, logit_softcap, ne00, ne03, ne10, ne13,
@@ -1055,7 +1081,7 @@ static void ftp_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     using S = ftp_shape<D>;
     const fattn_kernel_t kernel = flash_attn_tile_pascal<D, type_K, type_V, split, lds>;
     // K and V are read in their own types: no F16 copy
-    launch_fattn<D, S::ncols1, FTP_NCOLS2>(ctx, dst, kernel, FTP_NWARPS, 0, S::T, false, false, false, false, WARP_SIZE);
+    launch_fattn<D, S::ncols1, FTP_NCOLS2, char, char>(ctx, dst, kernel, FTP_NWARPS, 0, S::T, false, false, false, false, WARP_SIZE);
 }
 
 static int ftp_env_int(const char * name, const int dflt) {
@@ -1232,7 +1258,7 @@ bool ggml_cuda_flash_attn_ext_tile_pascal(ggml_backend_cuda_context & ctx, ggml_
                 GGML_LOG_INFO("%s: compute-6.1 decode attention kernel: head 256, q8_0 K/V, up to %d rows (GGML_CUDA_FATTN_DEC_PASCAL)\n",
                     __func__, fdp_max_rows());
             }
-            launch_fattn<256, 1, FTP_NCOLS2>(ctx, dst, flash_attn_dec_pascal<256>, FDP_NWARPS, 0, FDP_T,
+            launch_fattn<256, 1, FTP_NCOLS2, char, char>(ctx, dst, flash_attn_dec_pascal<256>, FDP_NWARPS, 0, FDP_T,
                 false, false, false, false, WARP_SIZE);
             return true;
         }
@@ -1276,7 +1302,7 @@ bool ggml_cuda_flash_attn_ext_tile_pascal(ggml_backend_cuda_context & ctx, ggml_
                     GGML_LOG_INFO("%s: compute-6.1 prompt attention: q8_0 K scored in int8 with dp4a (GGML_CUDA_FATTN_TILE_PASCAL_KDP)\n", __func__);
                 }
                 using S = ftp_shape<256>;
-                launch_fattn<256, S::ncols1, FTP_NCOLS2>(ctx, dst,
+                launch_fattn<256, S::ncols1, FTP_NCOLS2, char, char>(ctx, dst,
                     flash_attn_tile_pascal<256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, true, true>,
                     FTP_NWARPS, 0, S::T, false, false, false, false, WARP_SIZE);
             } else if (q8_0 && ftp_lds()) {

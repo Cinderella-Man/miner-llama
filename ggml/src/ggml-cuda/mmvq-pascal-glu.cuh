@@ -1,6 +1,13 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "quantize-types.cuh"
 
 // A gate product, an up product and their SWIGLU of 2 to 8 tokens as one launch on compute capability 6.1 (Pascal):
 // Qwen3.8-Flash-Next's shared expert in a speculative verify, where 41 of 47 layers otherwise run the gate and the up as

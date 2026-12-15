@@ -1,6 +1,13 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "quantize-types.cuh"
 
 // Sparse decode attention for GPUs without Turing tensor cores (the P106-090 and other Pascal cards): FLASH_ATTN_EXT
 // with the n_kv_max hint, as qwen4exp's 12 QSA layers call it, reads only the cells the mask keeps (the indexer's

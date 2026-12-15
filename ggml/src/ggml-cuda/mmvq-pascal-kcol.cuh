@@ -1,6 +1,13 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "quantize-types.cuh"
 
 // Matrix products of 1 to 8 tokens (columns) for compute capability 6.1 (Pascal), tuned for the 5-SM P106-090: each
 // weight is read once and decoded once per launch for all columns, and the activations are quantized into records that

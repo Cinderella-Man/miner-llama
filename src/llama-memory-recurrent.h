@@ -242,6 +242,7 @@ public:
     uint32_t get_head() const;
     int32_t  get_rs_z() const;
     uint32_t get_size() const;
+    bool     get_rs_in_place() const; // every state of the ubatch is read from its own cell
 
     // the state group the ubatches' new states are written to (see llama_memory_recurrent::n_grp)
     uint32_t get_grp() const;
@@ -256,6 +257,11 @@ public:
     int32_t s_copy(int i) const;
 
     bool     get_rs_replay() const;
+    bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
+    // the states are read from the cache (build_rs moves the gathered states into the ubatch's cells first): without
+    // rollback snapshots and with one state group only, since the move writes group 0's cells, which with the fork's
+    // pipelined decoding (n_grp > 1) may hold the state of a token still in flight
+    bool     get_rs_from_cache() const;
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
 
 private:

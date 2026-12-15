@@ -19,7 +19,15 @@
 // in the same order, the same reduction over a row's lanes, so a grid type's result is bit-identical to
 // mul_mat_vec_q_pascal's (IQ1_M has no one-token Pascal kernel).
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "quantize-types.cuh"
+#include "mm.cuh"
 #include "mmvq-pascal-impl.cuh"
 #include "unary.cuh"
 
@@ -445,7 +453,7 @@ static __global__ void mul_mat_vec_iq_pascal_mtok(const args p, const ggml_cuda_
     const int64_t xoff     = sample_x*p.sample_bytes_x + channel_x*p.channel_bytes_x;
     const char *  xu       = (shared_expert ? (const char *) fusion.shared_up : p.vx) + xoff;
     const char *  xg       = gate ? (const char *) (shared_expert ? fusion.shared_gate : fusion.gate) + xoff : nullptr;
-    float       * dst      = shared_expert ? fusion.shared_dst : p.dst;
+    float       * dst      = shared_expert ? (float *) fusion.shared_dst : p.dst;
     const int64_t bias_off = sample_dst*p.stride_sample_dst + channel_x*p.stride_channel_dst;
     rows_nt<type, gate, SU, 1, NTM>(nt, p, fusion, xu, xg, (char *) sm[threadIdx.y], (const uint32_t *) tab, act, doff,
                                     dst, bias_off);

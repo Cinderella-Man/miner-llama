@@ -1,6 +1,13 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "quantize-types.cuh"
 
 // GGML_OP_MOE_TAIL (ggml_moe_tail, ggml_moe_tail_ids): the low-weight tail of each token's routed experts, cut in the
 // arithmetic of the CPU backend (a double sum, IEEE divisions, a float running sum), so that both backends drop the same

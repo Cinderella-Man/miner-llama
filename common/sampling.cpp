@@ -468,6 +468,7 @@ struct common_sampler * common_sampler_init(
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .stats   = */ {},
     };
 
     return result;
@@ -552,6 +553,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .stats   = */ {},
     };
     result->stats = gsmpl->stats;
     return result;
@@ -1167,6 +1169,7 @@ static common_sampler * spec_block_clone_state(const common_sampler * gsmpl) {
         /* .cur     = */ {},
         /* .cur_p   = */ { nullptr, 0, -1, false },
         /* .rng     = */ gsmpl->rng,
+        /* .stats   = */ {},
     };
     result->stats = gsmpl->stats;
     return result;

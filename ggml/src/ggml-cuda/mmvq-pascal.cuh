@@ -1,6 +1,14 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
+#include "quantize-types.cuh"
+#include "mm.cuh"
 
 // Quantized matrix-vector products of 1 to 4 tokens (Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, IQ4_XS, Q6_K, Q2_0, IQ2_S,
 // IQ3_XXS, IQ2_XXS, IQ2_XS, IQ3_S) tuned for compute capability 6.1 (Pascal with dp4a). On small Pascal cards such as

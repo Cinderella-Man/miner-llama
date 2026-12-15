@@ -1,8 +1,8 @@
 #pragma once
 
-// CUDA graph capture and concurrent stream state, only needed by ggml-cuda.cu
+// CUDA graph capture and concurrent stream state, only needed by ggml-cuda.cu and fusion.cu
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 #include <algorithm>
 #include <unordered_map>
@@ -100,6 +100,7 @@ struct ggml_cuda_graph {
         // a source of another type at the same address with the same shape and strides (F16 and BF16, Q4_0 and
         // IQ4_NL) needs other kernels, so the type is a property too
         ggml_type node_src_type[GGML_MAX_SRC];
+        void *   extra_data;
     };
     std::vector<node_properties> node_props;
 

@@ -471,7 +471,7 @@ static __global__ void mul_mat_vec_q2_0_pascal_mtok(const mtok_args p, const ggm
     const int64_t xoff     = sample_x*p.sample_bytes_x + channel_x*p.channel_bytes_x;
     const char *  xu       = (shared_expert ? (const char *) fusion.shared_up : p.vx) + xoff;
     const char *  xg       = gate ? (const char *) (shared_expert ? fusion.shared_gate : fusion.gate) + xoff : nullptr;
-    float       * dst      = shared_expert ? fusion.shared_dst : p.dst;
+    float       * dst      = shared_expert ? (float *) fusion.shared_dst : p.dst;
     const int64_t bias_off = sample_dst*p.stride_sample_dst + channel_x*p.stride_channel_dst;
     char        * smw      = (char *) sm + (st == MTOK_SEG ?
         threadIdx.y * (WARP_SIZE * M * MTOK_WB) + ((lane >> p.lpr_log2) * M * MTOK_WB << p.lpr_log2) : 0);
