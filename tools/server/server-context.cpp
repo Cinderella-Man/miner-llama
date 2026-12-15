@@ -746,8 +746,10 @@ struct server_slot {
     // the drafted tokens kept
     std::vector<float> spec_draft_p;
 
-    // C624 (LLAMA_SPEC_LOOKAHEAD): this step's draft holds a guessed second window, verified in the same call
-    bool la_armed = false;
+    // C624 (LLAMA_SPEC_LOOKAHEAD): this step's draft holds a guessed second window, verified in the same call; the
+    // slot's store has its buffers on the cards (allocated before its first guess)
+    bool la_armed    = false;
+    bool la_store_ok = false;
 
     common_spec_adapt_state spec_adapt_state;
     common_spec_adapt_online spec_adapt_online; // C815: the rule the drafter takes while drafting, with this step's S
@@ -2265,8 +2267,9 @@ public:
     // draft-mtp's last drafting pass runs (verify_prepare_last_pass); the step's decode submits it. Off by default
     int          verify_prepare = 0;
 
-    // C624 (LLAMA_SPEC_LOOKAHEAD, server_spec_lookahead): on once load_model has checked what it needs; la_w is the
-    // verify window's drafts (--spec-draft-n-max)
+    // C624 (LLAMA_SPEC_LOOKAHEAD, server_spec_lookahead): on once load_model has checked what it needs (off again if
+    // the cards cannot hold its store); la_w is the verify window's drafts (--spec-draft-n-max), set while the drafter
+    // chains on
     bool    la_on = false;
     int32_t la_w  = 0;
     int          vprep_slot     = -1; // the slot whose verify pass is prepared in this step, -1: none
@@ -2838,6 +2841,7 @@ private:
         // window's rollback snapshots (n_rs_seq = n)
         common_params_speculative params_spec = params_base.speculative;
         la_on = false;
+        la_w  = 0;
         if (server_spec_lookahead::get().on) {
             const bool mtp = std::find(params_base.speculative.types.begin(), params_base.speculative.types.end(),
                                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
@@ -6679,8 +6683,9 @@ private:
             auto & ckpt  = slot.spec_ckpt;
 
             // C624 (LLAMA_SPEC_LOOKAHEAD): the whole chain when the drafter is sure enough of the window and the guessed
-            // bonus token, else the window's drafts alone, as without the switch
-            if (la_on) {
+            // bonus token, else the window's drafts alone, as without the switch (la_w stays set if the switch goes off
+            // later, while the drafter still chains on)
+            if (la_w > 0) {
                 const size_t w = (size_t) la_w;
                 slot.la_armed = false;
                 double p_chain = -1.0;
@@ -6689,7 +6694,21 @@ private:
                     for (size_t i = 0; i <= w; ++i) {
                         p_chain *= slot.spec_draft_p[i];
                     }
-                    slot.la_armed = p_chain >= (double) server_spec_lookahead::get().floor;
+                    slot.la_armed = la_on && p_chain >= (double) server_spec_lookahead::get().floor;
+                }
+                // the store's buffers before the first guess, filled with the state now (nothing waits): a miss must
+                // find them, so the switch goes off if the cards cannot hold them
+                if (slot.la_armed && !slot.la_store_ok && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS) {
+                    std::vector<uint8_t> blob(llama_state_seq_get_size_ext(ctx_tgt, slot.id, SERVER_LA_FLAGS | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
+                    slot.la_store_ok = !blob.empty() &&
+                        llama_state_seq_get_data_store_nowait(ctx_tgt, blob.data(), blob.size(), slot.id, SERVER_LA_STORE, SERVER_LA_FLAGS) == blob.size();
+                    if (!slot.la_store_ok) {
+                        SLT_WRN(slot, "%s", "LLAMA_SPEC_LOOKAHEAD: off, the cards cannot hold the store of the state after a window\n");
+                        la_on = false;
+                        slot.la_armed = false;
+                    } else {
+                        SLT_INF(slot, "LLAMA_SPEC_LOOKAHEAD: the store of the state after a window holds %zu bytes of its own besides the rows\n", blob.size());
+                    }
                 }
                 SLT_DBG(slot, "lookahead: %zu drafted, chain probability %.4f: %s\n", draft.size(), p_chain,
                         slot.la_armed ? "guess" : "the window alone");

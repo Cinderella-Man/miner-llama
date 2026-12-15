@@ -1091,8 +1091,10 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
     io.write(&cell_count, sizeof(cell_count));
 
-    // C624: the K rollback groups 1..n_rs_seq hold the last micro-batch's states only while no rollback is pending
-    const uint32_t n_rb = rollback && !rs_replay && n_rs_seq > 0 && !rb_pending ? n_grp - 1 : 0;
+    // C624: the K rollback groups 1..n_rs_seq, always (a device store keeps its buffers while its rows keep their
+    // sizes); they hold the last micro-batch's states only while no rollback is pending, and the meta says so (rs_max 0)
+    const uint32_t n_rb = rollback && !rs_replay && n_rs_seq > 0 ? n_grp - 1 : 0;
+    GGML_UNUSED(rb_pending);
 
     state_write_meta(io, cell_ranges, seq_id, rollback);
     state_write_data(io, cell_ranges_data, rollback ? &cell_ranges_base : nullptr, n_rb);
@@ -1604,7 +1606,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
             return false;
         }
         if (n_rb == 0 && !rs_replay) {
-            // no rows to roll back to (a rollback was pending when the state was saved)
+            // no rows to roll back to
             for (uint32_t i = 0; i < cell_count; ++i) {
                 cells[head + i].rs_max = 0;
             }
