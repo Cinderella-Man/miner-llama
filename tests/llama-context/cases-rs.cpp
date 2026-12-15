@@ -1359,6 +1359,12 @@ struct case_lookahead : ctx_test {
         if (llama_n_rs_seq(ctx.get()) < n_rs) {
             return case_result::skip("n_rs_seq is disabled");
         }
+        // the DSV4 cache keeps its own rollback (llama-kv-cache-dsv4), which LLAMA_STATE_SEQ_FLAGS_ROLLBACK does not carry
+        char arch[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch, sizeof(arch));
+        if (strcmp(arch, "deepseek4") == 0 || strcmp(arch, "deepseek41") == 0) {
+            return case_result::skip("the DSV4 cache's rollback does not travel with a stored state");
+        }
 
         llama_context * lctx = ctx.get();
         llama_context * rctx = ctx_ref.get();

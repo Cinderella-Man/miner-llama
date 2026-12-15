@@ -2846,7 +2846,12 @@ private:
             const bool mtp = std::find(params_base.speculative.types.begin(), params_base.speculative.types.end(),
                                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
             const int32_t w = params_base.speculative.draft.n_max;
+            // the DSV4 cache keeps its own rollback, which a stored state does not carry (LLAMA_STATE_SEQ_FLAGS_ROLLBACK)
+            char arch[64] = {};
+            llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+            const bool dsv4 = strcmp(arch, "deepseek4") == 0 || strcmp(arch, "deepseek41") == 0;
             const char * why =
+                dsv4                                           ? "the DSV4 cache's rollback does not travel with a stored state" :
                 !mtp                                           ? "it needs the MTP draft (--spec-type draft-mtp)" :
                 params_base.speculative.types.size() != 1      ? "it needs the MTP draft alone" :
                 params_base.n_parallel != 1                    ? "it needs one slot (-np 1)" :
