@@ -2850,10 +2850,13 @@ private:
             char arch[64] = {};
             llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
             const bool dsv4 = strcmp(arch, "deepseek4") == 0 || strcmp(arch, "deepseek41") == 0;
+            // the list starts with COMMON_SPECULATIVE_TYPE_NONE and --spec-type appends to it
+            const bool other_types = std::any_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                [](common_speculative_type t) { return t != COMMON_SPECULATIVE_TYPE_NONE && t != COMMON_SPECULATIVE_TYPE_DRAFT_MTP; });
             const char * why =
                 dsv4                                           ? "the DSV4 cache's rollback does not travel with a stored state" :
                 !mtp                                           ? "it needs the MTP draft (--spec-type draft-mtp)" :
-                params_base.speculative.types.size() != 1      ? "it needs the MTP draft alone" :
+                other_types                                    ? "it needs the MTP draft alone" :
                 params_base.n_parallel != 1                    ? "it needs one slot (-np 1)" :
                 w < 1                                          ? "it needs --spec-draft-n-max 1 or more" :
                 ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART
