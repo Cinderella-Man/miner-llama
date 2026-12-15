@@ -197,6 +197,9 @@ static void usage(char ** argv) {
     LOG("  --mtp-h-dev              Check that LLAMA_MTP_H_DEV's host and device rows give the MTP draft the same caches and drafts (CPU only)\n");
     LOG("  --mtp-incall-overlap     Check that checkpoints inside a call (C217) give the MTP draft's parts and drafts of separate calls,\n");
     LOG("                           with LLAMA_MTP_CATCHUP_OVERLAP off and on (CPU only)\n");
+    LOG("  --loop-slots             Check where inkling2_loop's cache slots sit in a layer split over every GPU: splits, copies\n");
+    LOG("                           and card changes of a one-token decode for LLAMA_LOOP_SLOTS=0, 1 and 2, and logits equal to\n");
+    LOG("                           the first GPU alone (C1211; LLAMA_TEST_ARCHS_LOOP=24,6,18,3,6 shapes it like Inkling 2 Mini)\n");
     LOG("  --quantize               Check that each model, quantized with llama-quantize's default rules (Q8_0), loads and\n");
     LOG("                           decodes one token with finite logits (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
@@ -282,6 +285,33 @@ static gguf_context_ptr archs_vocab() {
         throw std::runtime_error(std::string("LLAMA_ARCHS_VOCAB: no tokenizer in ") + path);
     }
     return vctx;
+}
+
+// LLAMA_TEST_ARCHS_LOOP=<layers>,<start>,<end>,<passes>,<block>: the inkling2 and inkling2_loop fixtures with that many
+// layers, attention-residual blocks of <block> layers whose last layer has global attention (the others a sliding
+// window), and for inkling2_loop the loop core [start, end) run <passes> times; Inkling 2 Mini is 24,6,18,3,6 (C1211,
+// --loop-slots). Unset: the small fixtures (3 layers, inkling2_loop's core layer 1 run twice)
+struct loop_shape {
+    bool     set     = false;
+    uint32_t n_layer = 0;
+    uint32_t start   = 0;
+    uint32_t end     = 0;
+    uint32_t passes  = 0;
+    uint32_t block   = 0;
+};
+
+static loop_shape get_loop_shape() {
+    loop_shape s;
+    const char * e = getenv("LLAMA_TEST_ARCHS_LOOP");
+    if (e == nullptr || *e == '\0') {
+        return s;
+    }
+    if (sscanf(e, "%u,%u,%u,%u,%u", &s.n_layer, &s.start, &s.end, &s.passes, &s.block) != 5 || s.block == 0 ||
+            s.start == 0 || s.start >= s.end || s.end > s.n_layer || s.start % s.block || s.end % s.block || s.passes < 2) {
+        throw std::runtime_error(std::string("LLAMA_TEST_ARCHS_LOOP='") + e + "' is not <layers>,<start>,<end>,<passes>,<block>");
+    }
+    s.set = true;
+    return s;
 }
 
 static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
@@ -370,6 +400,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head  = 4;
         n_ff    = 24;
         n_layer = 3;
+        if (const loop_shape s = get_loop_shape(); s.set) {
+            n_layer = s.n_layer;
+        }
     }
     if (vocab_ctx) {
         n_vocab = (uint32_t) gguf_get_arr_n(vocab_ctx.get(), gguf_find_key(vocab_ctx.get(), "tokenizer.ggml.tokens"));
@@ -762,11 +795,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_FLOOR,   uint32_t(4));
         ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_ALPHA,   0.1f);
         ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(2));
+        const loop_shape shape = get_loop_shape();
         if (loop) {
             // prelude 0, core 1, coda 2; the loader adds slot 3 for the second pass over the core
-            ms.add_kv(LLM_KV_LOOP_START,     uint32_t(1));
-            ms.add_kv(LLM_KV_LOOP_END,       uint32_t(2));
-            ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
+            ms.add_kv(LLM_KV_LOOP_START,     shape.set ? shape.start  : uint32_t(1));
+            ms.add_kv(LLM_KV_LOOP_END,       shape.set ? shape.end    : uint32_t(2));
+            ms.add_kv(LLM_KV_LOOP_COUNT,     shape.set ? shape.passes : uint32_t(2));
             ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
             ms.add_kv(LLM_KV_LOOP_VARYING,   false);
         }
@@ -781,7 +815,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_USED_COUNT,           uint32_t(2));
         std::vector<bool> pattern(n_layer);
         for (uint32_t i = 0; i < n_layer; ++i) {
-            pattern[i] = i % 2 == 0;
+            pattern[i] = shape.set ? i % shape.block != shape.block - 1 : i % 2 == 0;
         }
         std::vector<uint8_t> values(pattern.begin(), pattern.end());
         gguf_set_arr_data(ret.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(), GGUF_TYPE_BOOL, values.data(), values.size());
@@ -910,6 +944,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_RESIDUAL_SCALE,              3.5565588200778455f);
     // the inkling2_loop core boundaries must be multiples of the block size
     ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(arch == LLM_ARCH_INKLING2_LOOP ? 1 : 12));
+    if (const loop_shape s = get_loop_shape(); s.set && (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP)) {
+        ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,     s.block);
+    }
     ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA,        4.0f);
     ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 25.0f);
     ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,        -5.0f);
@@ -6211,6 +6248,309 @@ static int test_quantize(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+// --loop-slots (C1211): where a looped model's cache slots sit in a layer split. Each model (by default inkling2_loop,
+// and inkling2, its plain sibling, as the control) runs on every GPU in a layer split with equal shares, with the cache
+// slots placed by index (LLAMA_LOOP_SLOTS=0, upstream's placement) and on the devices of the layers they run (=1, the
+// default, and =2), and on the first GPU alone. For each run: the scheduler's graph splits of a one-token decode, the
+// tensors it copies into them, and how often the work moves from one card to another (from GGML_SCHED_DEBUG=1's
+// assignment lines), and the logits of a 16-token prompt and of 4 tokens decoded one at a time, which must equal the
+// single card's bit for bit. A model without repeated slots must split and copy the same with every value. Shape the
+// fixtures like the real model with LLAMA_TEST_ARCHS_LOOP (24,6,18,3,6 for Inkling 2 Mini). Needs two or more GPUs.
+static int test_loop_slots(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    struct split_rec {
+        std::string backend;
+        int         n_inputs = 0;
+        std::string inputs; // the names of the copied tensors
+    };
+    struct capture_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int                      verbosity;
+        bool                     on = false; // collect the scheduler's assignment lines
+        std::string              line;       // the line being assembled from the log's pieces
+        std::vector<split_rec>   splits;     // the last assignment printed while on
+        std::vector<std::string> placement;  // the loader's lines on the cache slots
+
+        capture_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+
+        void feed(const char * text) {
+            for (const char * p = text; *p; ++p) {
+                if (*p == '\n') {
+                    take();
+                    line.clear();
+                } else {
+                    line += *p;
+                }
+            }
+        }
+
+        // "## SPLIT #<i>: <backend> # <n> inputs[: [<name> (<size>)] ...]"
+        void take() {
+            if (line.find("load_tensors") != std::string::npos && line.find("cache slots") != std::string::npos) {
+                placement.push_back(line);
+            }
+            const size_t at = line.find("## SPLIT #");
+            if (!on || at == std::string::npos) {
+                return;
+            }
+            const size_t c = line.find(": ", at);
+            const size_t h = c == std::string::npos ? std::string::npos : line.find(" # ", c);
+            if (h == std::string::npos) {
+                return;
+            }
+            if (atoi(line.c_str() + at + 10) == 0) {
+                splits.clear(); // a new assignment
+            }
+            split_rec r;
+            r.backend  = line.substr(c + 2, h - c - 2);
+            r.n_inputs = atoi(line.c_str() + h + 3);
+            for (size_t q = line.find('[', h); q != std::string::npos; q = line.find('[', q + 1)) {
+                const size_t e = line.find(']', q);
+                if (e == std::string::npos) {
+                    break;
+                }
+                std::string item = line.substr(q + 1, e - q - 1);
+                const size_t s = item.rfind(" (");
+                if (s != std::string::npos) {
+                    item.resize(s);
+                }
+                r.inputs += (r.inputs.empty() ? "" : ", ") + item;
+                q = e;
+            }
+            splits.push_back(r);
+        }
+    };
+    capture_t cap(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        capture_t * cap = (capture_t *) user_data;
+        cap->feed(text);
+        if (common_log_get_verbosity(level) <= cap->verbosity) {
+            cap->log_old.callback(level, text, cap->log_old.user_data);
+        }
+    }, &cap);
+
+    std::vector<ggml_backend_dev_t> gpus;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            gpus.push_back(dev);
+        }
+    }
+    if (gpus.size() < 2) {
+        LOG("--loop-slots needs two or more GPUs, found %zu\n", gpus.size());
+        llama_log_set(cap.log_old.callback, cap.log_old.user_data);
+        return 1;
+    }
+
+    // the scheduler reads it when a context makes its scheduler
+    test_setenv("GGML_SCHED_DEBUG", "1");
+
+    const uint32_t n_prompt = 16;
+    const uint32_t n_gen    = 4;
+
+    struct run_t {
+        std::string            label;
+        const char *           loop_slots = nullptr; // LLAMA_LOOP_SLOTS, nullptr: unset
+        std::vector<float>     logits;               // the prompt's, then each decoded token's
+        std::vector<split_rec> tg;                   // the assignment of a one-token decode
+        std::string            placement;
+        std::string            err;
+    };
+
+    auto run = [&](const llm_arch arch, const bool moe, const std::vector<ggml_backend_dev_t> & devs, run_t & r) {
+        test_setenv("LLAMA_LOOP_SLOTS", r.loop_slots);
+        cap.placement.clear();
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+
+        llama_model_params mparams = llama_model_default_params();
+        mparams.progress_callback = silent_model_load_progress;
+        std::vector<ggml_backend_dev_t> devs_copy = devs;
+        devs_copy.push_back(nullptr);
+        mparams.devices    = devs_copy.data();
+        mparams.split_mode = LLAMA_SPLIT_MODE_LAYER;
+        std::vector<float> tensor_split(llama_max_devices(), 0.0f);
+        std::fill(tensor_split.begin(), tensor_split.begin() + devs.size(), 1.0f);
+        mparams.tensor_split = tensor_split.data();
+
+        tensor_data_params tensor_params = { seed, stdev };
+        llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, mparams));
+        if (!model) {
+            r.err = "model";
+            return;
+        }
+        for (const std::string & l : cap.placement) {
+            r.placement += (r.placement.empty() ? "" : " / ") + l;
+        }
+
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 0;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.n_ubatch        = 64;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), cparams));
+        if (!lctx) {
+            r.err = "context";
+            return;
+        }
+
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const std::vector<llama_token> tokens = get_tokens(n_prompt + n_gen, n_vocab, seed);
+        r.logits = get_logits(model.get(), lctx.get(), std::vector<llama_token>(tokens.begin(), tokens.begin() + n_prompt));
+
+        common_batch batch(lctx.get());
+        for (uint32_t k = 0; k < n_gen; k++) {
+            batch.clear();
+            batch.add(tokens[n_prompt + k], n_prompt + k, 0, true);
+            cap.on = true;
+            cap.splits.clear();
+            const int32_t ret = llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            cap.on = false;
+            if (ret != 0) {
+                r.err = "decode";
+                return;
+            }
+            // a reused graph is not split again and prints nothing
+            if (!cap.splits.empty()) {
+                r.tg = cap.splits;
+            }
+            const float * logits_ith = llama_get_logits_ith(lctx.get(), 0);
+            r.logits.insert(r.logits.end(), logits_ith, logits_ith + n_vocab);
+        }
+        if (r.tg.empty()) {
+            r.err = "no assignment printed";
+        }
+    };
+
+    // the copies into the splits and the moves from one card to another (two GPU splits in a row on different cards)
+    auto copies = [](const run_t & r) {
+        int n = 0;
+        for (const split_rec & s : r.tg) {
+            n += s.n_inputs;
+        }
+        return n;
+    };
+    auto card_changes = [](const run_t & r) {
+        int n = 0;
+        for (size_t i = 1; i < r.tg.size(); i++) {
+            const bool gpu_prev = r.tg[i - 1].backend.rfind("CPU", 0) != 0;
+            const bool gpu      = r.tg[i].backend.rfind("CPU", 0) != 0;
+            n += gpu_prev && gpu && r.tg[i].backend != r.tg[i - 1].backend;
+        }
+        return n;
+    };
+    auto same_tg = [](const run_t & a, const run_t & b) {
+        if (a.tg.size() != b.tg.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < a.tg.size(); i++) {
+            if (a.tg[i].backend != b.tg[i].backend || a.tg[i].n_inputs != b.tg[i].n_inputs || a.tg[i].inputs != b.tg[i].inputs) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::vector<llm_arch> archs;
+    if (arch_filter.empty()) {
+        archs = { LLM_ARCH_INKLING2_LOOP, LLM_ARCH_INKLING2 };
+    } else {
+        for (const llm_arch arch : llama_arch_all()) {
+            if (arch != LLM_ARCH_UNKNOWN && arch_matches(arch_filter, arch) && arch_supported(arch)) {
+                archs.push_back(arch);
+            }
+        }
+    }
+
+    const std::string split_label = std::to_string(gpus.size()) + " GPUs, layer split";
+    LOG("|%14s|%22s|%16s|%7s|%7s|%13s|%-40s|\n", "Model arch.", "Devices", "LLAMA_LOOP_SLOTS", "Splits", "Copies", "Card changes", " Logits vs. the first GPU alone");
+    LOG("|--------------|----------------------|----------------|-------|-------|-------------|----------------------------------------|\n");
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    std::vector<std::string> details;
+    for (const llm_arch arch : archs) {
+        const bool moe = moe_implemented(arch);
+        std::vector<run_t> runs(4);
+        runs[0].label = get_device_label(gpus[0]) + " alone";
+        runs[1].label = split_label;
+        runs[1].loop_slots = "0";
+        runs[2].label = split_label;
+        runs[2].loop_slots = "1";
+        runs[3].label = split_label;
+        runs[3].loop_slots = "2";
+        for (size_t i = 0; i < runs.size(); i++) {
+            try {
+                run(arch, moe, i == 0 ? std::vector<ggml_backend_dev_t>{ gpus[0] } : gpus, runs[i]);
+            } catch (const std::exception & e) {
+                runs[i].err = e.what();
+            }
+        }
+        test_setenv("LLAMA_LOOP_SLOTS", nullptr);
+
+        const bool looped = runs[2].placement.find("on the devices of the") != std::string::npos;
+        for (size_t i = 0; i < runs.size(); i++) {
+            const run_t & r = runs[i];
+            std::string status;
+            bool ok = r.err.empty();
+            if (!ok) {
+                status = "\033[1;31mFAIL\033[0m (" + r.err + ")";
+            } else if (i == 0) {
+                status = "reference";
+            } else if (!runs[0].err.empty()) {
+                ok = false;
+                status = "\033[1;31mFAIL\033[0m (no reference)";
+            } else if (r.logits.size() == runs[0].logits.size() &&
+                    memcmp(r.logits.data(), runs[0].logits.data(), r.logits.size()*sizeof(float)) == 0) {
+                status = "\033[1;32mOK\033[0m (bit for bit)";
+            } else {
+                ok = false;
+                char buf[64];
+                snprintf(buf, sizeof(buf), " (nmse %.3e)", r.logits.size() == runs[0].logits.size() ? nmse(runs[0].logits, r.logits) : -1.0);
+                status = "\033[1;31mFAIL\033[0m" + std::string(buf);
+            }
+            // without repeated slots every value must split and copy as by index
+            if (ok && !looped && i >= 2 && !same_tg(r, runs[1])) {
+                ok = false;
+                status = "\033[1;31mFAIL\033[0m (moved without repeated slots)";
+            }
+            if (i > 0) {
+                n_tests++;
+                n_failed += !ok;
+            }
+            LOG("|%14s|%22s|%16s|%7zu|%7d|%13d| %s\n", llama_arch_name(arch), r.label.c_str(), r.loop_slots ? r.loop_slots : "unset",
+                r.tg.size(), copies(r), card_changes(r), status.c_str());
+
+            std::string d = std::string(llama_arch_name(arch)) + " | " + r.label + " | LLAMA_LOOP_SLOTS=" + (r.loop_slots ? r.loop_slots : "unset") + "\n";
+            d += "  placement: " + (r.placement.empty() ? std::string("(no line)") : r.placement) + "\n";
+            for (size_t j = 0; j < r.tg.size(); j++) {
+                d += "  split " + std::to_string(j) + ": " + r.tg[j].backend + ", " + std::to_string(r.tg[j].n_inputs) + " copies" +
+                    (r.tg[j].inputs.empty() ? "" : ": " + r.tg[j].inputs) + "\n";
+            }
+            details.push_back(d);
+        }
+    }
+
+    LOG("\nThe one-token decode's splits (the backend of each, then the tensors copied into it):\n");
+    for (const std::string & d : details) {
+        LOG("%s", d.c_str());
+    }
+    if (n_failed == 0) {
+        LOG("Summary: all %zu test(s) passed\n", n_tests);
+    } else {
+        LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    }
+
+    test_setenv("GGML_SCHED_DEBUG", nullptr);
+    llama_log_set(cap.log_old.callback, cap.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -6233,6 +6573,7 @@ int main(int argc, char ** argv) {
     bool kv_seq_rm_time = false;
     bool ngram_prefetch = false;
     bool quantize = false;
+    bool loop_slots = false;
     bool mtp_graph_keep = false;
     bool mtp_replan = false;
     bool verify_prepare = false;
@@ -6335,6 +6676,8 @@ int main(int argc, char ** argv) {
             ngram_prefetch = true;
         } else if (strcmp(argv[i], "--quantize") == 0) {
             quantize = true;
+        } else if (strcmp(argv[i], "--loop-slots") == 0) {
+            loop_slots = true;
         } else if (strcmp(argv[i], "--mtp") == 0) {
             save_mtp = true;
         } else if (strcmp(argv[i], "--mtp-draft") == 0) {
@@ -6403,6 +6746,9 @@ int main(int argc, char ** argv) {
         }
         if (quantize) {
             return test_quantize(arch_filter, seed, stdev, verbosity);
+        }
+        if (loop_slots) {
+            return test_loop_slots(arch_filter, seed, stdev, verbosity);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {
