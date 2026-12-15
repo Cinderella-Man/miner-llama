@@ -1305,6 +1305,205 @@ private:
     bool partial;
 };
 
+// C624: a lookahead step (LLAMA_SPEC_LOOKAHEAD in the server) verifies a window of four tokens and a guessed second
+// window in one call, cut after the first, where an in-call fill stores the state with LLAMA_STATE_SEQ_FLAGS_ROLLBACK.
+// - the call's first four rows are the logits of the first window decoded alone, bit for bit (the cut and the second
+//   micro-batch change nothing before them)
+// - a miss (0 to 3 of the first window's drafts kept): the store restored, the first window rolled back to its kept
+//   tokens, and the context continues as one that decoded the first window alone and rolled it back, bit for bit
+// - restored without the flag, the same rollback is refused (the store then holds no rollback rows or depth)
+// - a hit (the second window partly kept): no restore, the rollback inside the second window, and the context continues
+//   as one that decoded the two windows in two calls, bit for bit
+// With LLAMA_RS_REPLAY unset the flag carries the n_rs_seq rollback rows, set it carries the rollback depth of the
+// pending tokens
+struct case_lookahead : ctx_test {
+    explicit case_lookahead(bool partial_) : partial(partial_) {}
+
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return partial ? "lookahead_p" : "lookahead"; }
+
+    const char * description() const override {
+        return partial ? "a lookahead call's in-call store (partial states) rolls a missed guess back to the first window"
+                       : "a lookahead call's in-call store (whole states) rolls a missed guess back to the first window";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        constexpr uint32_t  n_rs     = 3; // an MTP draft of three: windows of four tokens
+        constexpr llama_pos n_win    = 4;
+        constexpr llama_pos n_prompt = 20;
+        constexpr llama_pos n_cont   = 5;
+        constexpr int32_t   store    = 5;
+
+        const llama_pos p_win  = n_prompt;          // the first window
+        const llama_pos p_next = n_prompt + n_win;  // the guessed second window
+        const llama_pos p_end  = p_next + n_win;
+
+        const llama_state_seq_flags flags    = partial ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE;
+        const llama_state_seq_flags flags_rb = flags | LLAMA_STATE_SEQ_FLAGS_ROLLBACK;
+
+        ctx_opts opts;
+        opts.n_ctx     = 256;
+        opts.n_batch   = 64;
+        opts.n_ubatch  = 16;
+        opts.n_seq_max = 1;
+        opts.n_rs_seq  = n_rs;
+
+        auto ctx     = mr.ctx(opts);
+        auto ctx_ref = mr.ctx(opts);
+        if (!ctx || !ctx_ref) {
+            return case_result::fail();
+        }
+        if (llama_n_rs_seq(ctx.get()) < n_rs) {
+            return case_result::skip("n_rs_seq is disabled");
+        }
+
+        llama_context * lctx = ctx.get();
+        llama_context * rctx = ctx_ref.get();
+
+        llama_tokens tokens;
+        for (llama_pos pos = 0; pos < p_end + n_cont + 8; ++pos) {
+            tokens.push_back(gen_token(n_vocab, 0, pos));
+        }
+
+        using run_logits = std::vector<std::vector<float>>;
+
+        // [p0, p1) of seq 0 in one call, the logits of every row
+        const auto decode_all = [&](llama_context * c, llama_pos p0, llama_pos p1, run_logits & out) {
+            common_batch batch(c);
+            for (llama_pos pos = p0; pos < p1; ++pos) {
+                batch.add(tokens[pos], pos, 0, true);
+            }
+            if (llama_process(c, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return false;
+            }
+            out.clear();
+            for (int32_t i = 0; i < (int32_t) (p1 - p0); ++i) {
+                const float * l = llama_get_logits_ith(c, i);
+                if (l == nullptr) {
+                    return false;
+                }
+                out.emplace_back(l, l + n_vocab);
+            }
+            return true;
+        };
+
+        // the continuation from p, one token at a time (the kept tokens' successors, as the server decodes them)
+        const auto run_seq = [&](llama_context * c, llama_pos p, run_logits & out) {
+            out.clear();
+            for (llama_pos pos = p; pos < p + n_cont; ++pos) {
+                std::vector<float> logits;
+                if (!decode_one(c, tokens[pos], pos, 0) || !get_current_logits(c, logits)) {
+                    return false;
+                }
+                out.push_back(std::move(logits));
+            }
+            return true;
+        };
+
+        const auto bitwise_equal = [](const run_logits & a, size_t a0, const run_logits & b, size_t b0, size_t n) {
+            if (a.size() < a0 + n || b.size() < b0 + n || n == 0) {
+                return false;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                if (a[a0 + i].size() != b[b0 + i].size() ||
+                    memcmp(a[a0 + i].data(), b[b0 + i].data(), a[a0 + i].size()*sizeof(float)) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        const auto trim = [&](llama_context * c, llama_pos p) {
+            return llama_memory_seq_rm(llama_get_memory(c), 0, p, -1);
+        };
+
+        const auto prompt = [&](llama_context * c) {
+            llama_memory_clear(llama_get_memory(c), true);
+            return decode_seq(c, tokens, 0, n_prompt, 0, false);
+        };
+
+        // the lookahead call: both windows, the state stored after the first (with or without the rollback flag)
+        const auto lookahead_call = [&](llama_state_seq_flags f, run_logits & out, std::vector<uint8_t> & blob) {
+            llama_state_seq_store_at(lctx, 0, store, (uint32_t) n_win, f);
+            if (!decode_all(lctx, p_win, p_end, out)) {
+                return false;
+            }
+            blob.resize(llama_state_seq_store_at_get(lctx, nullptr, 0, 0, store, nullptr, nullptr));
+            return !blob.empty() &&
+                llama_state_seq_store_at_get(lctx, blob.data(), blob.size(), 0, store, nullptr, nullptr) == blob.size();
+        };
+
+        const auto restore = [&](llama_state_seq_flags f, const std::vector<uint8_t> & blob) {
+            return llama_state_seq_set_data_store(lctx, blob.data(), blob.size(), 0, store, f) == blob.size();
+        };
+
+        int n_checked = 0;
+
+        // misses: the first window keeps 1 to 4 of its tokens (0 to 3 drafts); the reference decodes it alone
+        for (llama_pos n_keep = 1; n_keep <= n_win; ++n_keep) {
+            const llama_pos p_keep = p_win + n_keep;
+
+            run_logits la;
+            run_logits win_ref;
+            run_logits cont;
+            run_logits cont_ref;
+            std::vector<uint8_t> blob;
+
+            CTX_REQUIRE(prompt(lctx) && lookahead_call(flags_rb, la, blob), "the lookahead call failed");
+            CTX_REQUIRE(prompt(rctx) && decode_all(rctx, p_win, p_next, win_ref), "the reference's window failed");
+            CTX_REQUIRE(bitwise_equal(la, 0, win_ref, 0, n_win), "the lookahead call's first window has other logits than the window alone");
+
+            CTX_REQUIRE(restore(flags_rb, blob), "the restore of the store failed");
+            CTX_REQUIRE(trim(lctx, p_keep), "the restored first window could not be rolled back");
+            CTX_REQUIRE(trim(rctx, p_keep), "the reference's window could not be rolled back");
+            CTX_REQUIRE(run_seq(lctx, p_keep, cont) && run_seq(rctx, p_keep, cont_ref), "a continuation failed");
+            CTX_REQUIRE(bitwise_equal(cont, 0, cont_ref, 0, n_cont), "the miss continues with other logits than the window alone");
+            n_checked++;
+
+            // without the flag the store holds the state after the first window but nothing to roll back into
+            if (n_keep < n_win) {
+                CTX_REQUIRE(prompt(lctx) && lookahead_call(flags, la, blob), "the lookahead call without the flag failed");
+                CTX_REQUIRE(restore(flags, blob), "the restore without the flag failed");
+                CTX_REQUIRE(!trim(lctx, p_keep), "a store without the flag was rolled back into its window");
+            }
+        }
+
+        // hits: the second window keeps 1 to 4 of its tokens; the reference decodes the two windows in two calls
+        for (llama_pos n_keep = 1; n_keep <= n_win; ++n_keep) {
+            const llama_pos p_keep = p_next + n_keep;
+
+            run_logits la;
+            run_logits win_ref;
+            run_logits next_ref;
+            run_logits cont;
+            run_logits cont_ref;
+            std::vector<uint8_t> blob;
+
+            CTX_REQUIRE(prompt(lctx) && lookahead_call(flags_rb, la, blob), "the lookahead call failed");
+            CTX_REQUIRE(prompt(rctx) && decode_all(rctx, p_win, p_next, win_ref) && decode_all(rctx, p_next, p_end, next_ref),
+                        "the reference's two windows failed");
+            CTX_REQUIRE(bitwise_equal(la, n_win, next_ref, 0, n_win), "the lookahead call's second window has other logits than its own call");
+
+            CTX_REQUIRE(n_keep == n_win || trim(lctx, p_keep), "the second window could not be rolled back");
+            CTX_REQUIRE(n_keep == n_win || trim(rctx, p_keep), "the reference's second window could not be rolled back");
+            CTX_REQUIRE(run_seq(lctx, p_keep, cont) && run_seq(rctx, p_keep, cont_ref), "a continuation failed");
+            CTX_REQUIRE(bitwise_equal(cont, 0, cont_ref, 0, n_cont), "the hit continues with other logits than the two calls");
+            n_checked++;
+        }
+
+        const char * replay = getenv("LLAMA_RS_REPLAY");
+        TLOG_INF("%s: LLAMA_RS_REPLAY=%s, %d misses and hits continue bit for bit\n", __func__, replay ? replay : "", n_checked);
+
+        return case_result::pass();
+    }
+
+private:
+    bool partial;
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -1322,6 +1521,8 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_store_nowait>(true));
     cases.push_back(std::make_unique<case_store_pending>(false));
     cases.push_back(std::make_unique<case_store_pending>(true));
+    cases.push_back(std::make_unique<case_lookahead>(false));
+    cases.push_back(std::make_unique<case_lookahead>(true));
 
     return cases;
 }

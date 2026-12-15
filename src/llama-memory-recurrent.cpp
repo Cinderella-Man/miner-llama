@@ -1003,10 +1003,14 @@ size_t llama_memory_recurrent::size_p_bytes() const {
 }
 
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    GGML_UNUSED(flags);
+    // C624: the last micro-batch's rollback travels with the state (a lookahead window's miss restores the state after
+    // the verify window and rolls back inside it)
+    const bool rollback = (flags & LLAMA_STATE_SEQ_FLAGS_ROLLBACK) != 0;
 
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data; // logical source row ranges
+    std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_base; // C624: the source rows in group 0
+    bool rb_pending = false; // C624: a rollback is pending, so the rollback groups no longer hold the last micro-batch's
     uint32_t cell_count = 0;
 
     // Count the number of cells with the specified seq_id
@@ -1047,6 +1051,12 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
             } else {
                 cell_ranges_data.back().second++;
             }
+            if (cell_ranges_base.empty() || cell_ranges_base.back().second != (uint32_t) data_id) {
+                cell_ranges_base.emplace_back((uint32_t) data_id, (uint32_t) data_id + 1);
+            } else {
+                cell_ranges_base.back().second++;
+            }
+            rb_pending = rb_pending || rs_idx_cur != 0;
 
             if (cell_range_begin == size) {
                 cell_range_begin = i;
@@ -1081,12 +1091,15 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
     io.write(&cell_count, sizeof(cell_count));
 
-    state_write_meta(io, cell_ranges, seq_id);
-    state_write_data(io, cell_ranges_data);
+    // C624: the K rollback groups 1..n_rs_seq hold the last micro-batch's states only while no rollback is pending
+    const uint32_t n_rb = rollback && !rs_replay && n_rs_seq > 0 && !rb_pending ? n_grp - 1 : 0;
+
+    state_write_meta(io, cell_ranges, seq_id, rollback);
+    state_write_data(io, cell_ranges_data, rollback ? &cell_ranges_base : nullptr, n_rb);
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    GGML_UNUSED(flags);
+    const bool rollback = (flags & LLAMA_STATE_SEQ_FLAGS_ROLLBACK) != 0;
 
     uint32_t cell_count;
     io.read(&cell_count, sizeof(cell_count));
@@ -1095,13 +1108,13 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
 
     // save the head of the restored cells - could be needed to clear the state
     // the head is valid only when state_read_meta() succeeded
-    const bool meta_read = state_read_meta(io, cell_count, seq_id);
+    const bool meta_read = state_read_meta(io, cell_count, seq_id, rollback);
     const uint32_t cell_head = head;
 
     res = res && meta_read;
 
     try {
-        res = res && state_read_data(io, cell_count);
+        res = res && state_read_data(io, cell_count, rollback);
     } catch (...) {
         res = false;
     }
@@ -1121,7 +1134,7 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
     }
 }
 
-void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id) const {
+void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id, bool rollback) const {
     for (const auto & range : cell_ranges) {
         for (uint32_t i = range.first; i < range.second; ++i) {
             const auto & cell = cells[i];
@@ -1140,11 +1153,25 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
             if (rs_replay) {
                 io.write(&cell.rs_pend, sizeof(cell.rs_pend));
             }
+
+            // C624: the largest rollback the restored state allows (none while one is already pending)
+            if (rollback) {
+                uint32_t rs_max_w = cell.rs_max;
+                if (n_rs_seq != 0) {
+                    for (const llama_seq_id s : cell.seq_id) {
+                        if (s >= 0 && (size_t) s < rs_idx.size() && rs_idx[s] != 0) {
+                            rs_max_w = 0;
+                        }
+                    }
+                }
+                io.write(&rs_max_w, sizeof(rs_max_w));
+            }
         }
     }
 }
 
-void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
+void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
+                                              const std::vector<std::pair<uint32_t, uint32_t>> * cell_ranges_base, uint32_t n_rb) const {
     const uint32_t s_trans = 0;
     const uint32_t n_layer = hparams.n_layer();
 
@@ -1253,9 +1280,36 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             }
         }
     }
+
+    // C624: the K rollback groups 1..n_rs_seq of the cells (the states inside the last micro-batch), in the order of the
+    // data above: r and the PLE history per layer, then s per layer
+    if (cell_ranges_base) {
+        io.write(&n_rb, sizeof(n_rb));
+
+        for (uint32_t g = 1; g <= n_rb; ++g) {
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                for (ggml_tensor * t : { r_l[il], p_l[il] }) {
+                    if (t == nullptr) continue;
+
+                    const size_t size_row = t->nb[1];
+                    for (const auto & range : *cell_ranges_base) {
+                        io.write_tensor(t, ((size_t) g*size + range.first) * size_row, (range.second - range.first) * size_row);
+                    }
+                }
+            }
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                if (s_l[il] == nullptr) continue;
+
+                const size_t size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+                for (const auto & range : *cell_ranges_base) {
+                    io.write_tensor(s_l[il], ((size_t) g*size + range.first) * size_row, (range.second - range.first) * size_row);
+                }
+            }
+        }
+    }
 }
 
-bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id) {
+bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id, bool rollback) {
     if (dest_seq_id != -1) {
         // single sequence
         if (cell_count > size) {
@@ -1274,6 +1328,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
         llama_ubatch ubatch = balloc.ubatch_reserve(cell_count, 1);
 
         std::vector<uint32_t> rs_pend(cell_count, 0);
+        std::vector<uint32_t> rs_max_r(cell_count, 0); // C624
 
         for (uint32_t i = 0; i < cell_count; ++i) {
             llama_pos pos;
@@ -1289,6 +1344,14 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
 
             if (rs_replay) {
                 io.read(&rs_pend[i], sizeof(rs_pend[i]));
+            }
+
+            if (rollback) {
+                io.read(&rs_max_r[i], sizeof(rs_max_r[i]));
+                if (rs_max_r[i] > n_rs_seq) {
+                    LLAMA_LOG_ERROR("%s: rollback depth %u beyond n_rs_seq %u\n", __func__, rs_max_r[i], n_rs_seq);
+                    return false;
+                }
             }
 
             ubatch.pos[i] = pos;
@@ -1309,9 +1372,10 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
         GGML_ASSERT(cells[head].has_seq_id(dest_seq_id));
         GGML_ASSERT(cells[head + cell_count - 1].has_seq_id(dest_seq_id));
 
+        // C624: with LLAMA_STATE_SEQ_FLAGS_ROLLBACK the rollback the saved micro-batch allowed (its rows were saved too)
         for (uint32_t i = 0; i < cell_count; ++i) {
             cells[head + i].rs_pend = rs_pend[i];
-            cells[head + i].rs_max  = 0;
+            cells[head + i].rs_max  = rollback ? rs_max_r[i] : 0;
         }
     } else {
         // whole KV cache restore
@@ -1356,6 +1420,12 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
             if (rs_replay) {
                 io.read(&cell.rs_pend, sizeof(cell.rs_pend));
             }
+
+            if (rollback) {
+                uint32_t rs_max_w = 0;
+                io.read(&rs_max_w, sizeof(rs_max_w));
+                cell.rs_max = std::min(rs_max_w, n_rs_seq);
+            }
         }
 
         head = 0;
@@ -1371,7 +1441,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
     return true;
 }
 
-bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell_count) {
+bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell_count, bool rollback) {
     uint32_t s_trans;
     uint32_t n_layer;
     io.read(&s_trans, sizeof(s_trans));
@@ -1521,6 +1591,36 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
                 if (cell_count) {
                     io.read_tensor(t, head * t->nb[1], cell_count * t->nb[1]);
                 }
+            }
+        }
+    }
+
+    // C624: the K rollback groups, as state_write_data wrote them
+    if (rollback) {
+        uint32_t n_rb = 0;
+        io.read(&n_rb, sizeof(n_rb));
+        if (n_rb != 0 && (rs_replay || n_rb + 1 != n_grp)) {
+            LLAMA_LOG_ERROR("%s: %u rollback groups saved, this memory has %u\n", __func__, n_rb, n_grp - 1);
+            return false;
+        }
+        if (n_rb == 0 && !rs_replay) {
+            // no rows to roll back to (a rollback was pending when the state was saved)
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                cells[head + i].rs_max = 0;
+            }
+        }
+
+        for (uint32_t g = 1; g <= n_rb; ++g) {
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                for (ggml_tensor * t : { r_l[il], p_l[il] }) {
+                    if (t == nullptr || cell_count == 0) continue;
+                    io.read_tensor(t, ((size_t) g*size + head) * t->nb[1], cell_count * t->nb[1]);
+                }
+            }
+            for (uint32_t il = 0; il < n_layer; ++il) {
+                if (s_l[il] == nullptr || cell_count == 0) continue;
+                const size_t size_row = ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+                io.read_tensor(s_l[il], ((size_t) g*size + head) * size_row, cell_count * size_row);
             }
         }
     }
