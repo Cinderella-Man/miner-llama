@@ -33,6 +33,17 @@ static bool qwen4exp_mtp_embd_first() {
     return enabled;
 }
 
+// GGML_CUDA_GDN_AB (C308, Q868): a recurrent layer's beta product and sigmoid, then its alpha product and gate, are
+// kept together, so that the CUDA backend can run them as one launch; the same nodes and values, only their order. The
+// CUDA side reads the same variable (ggml-cuda.cu, ggml_cuda_gdn_ab_run)
+static bool qwen4exp_gdn_ab_order() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_GDN_AB");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
     if (value == 0) {
@@ -1624,6 +1635,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, model.layers[il].ssm_a);  // -A_log.exp() * softplus
     cb(gate, "gate", il);
+    if (qwen4exp_gdn_ab_order()) {
+        ggml_build_forward_expand(gf, beta);
+        ggml_build_forward_expand(gf, gate);
+    }
 
     gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
 

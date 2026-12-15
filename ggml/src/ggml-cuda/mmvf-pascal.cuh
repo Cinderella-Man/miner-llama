@@ -26,3 +26,12 @@ bool ggml_cuda_mmvf_pascal_supports(const ggml_tensor * src0, const ggml_tensor 
 // mul_mat_vec_f. Returns false (nothing launched) otherwise.
 bool ggml_cuda_mmvf_pascal(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_cuda_mm_fusion_args_host * fusion,
                            ggml_tensor * dst, cudaStream_t stream);
+
+// C308 (Q868), GGML_CUDA_GDN_AB: a Gated DeltaNet layer's beta and alpha products mm_b and mm_a (BF16 weights of one
+// shape, the same FP32 activations) with their gates in one launch: dst_b = sigmoid(beta), dst_a = softplus(alpha + dt) *
+// ssm_a, each the unfused nodes' values bit for bit. dt and ssm_a hold one FP32 value a row. Returns false (nothing
+// launched) unless ggml_cuda_mmvf_pascal takes both products with its plain kernel. fault (checks only) adds 1 to
+// every gate.
+bool ggml_cuda_mmvf_pascal_gdn_ab(const ggml_tensor * mm_b, const ggml_tensor * mm_a, const ggml_tensor * dt,
+                                   const ggml_tensor * ssm_a, ggml_tensor * dst_b, ggml_tensor * dst_a, bool fault,
+                                   cudaStream_t stream);

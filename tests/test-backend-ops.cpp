@@ -6770,6 +6770,137 @@ struct test_gdn_conv_cache_fusion : public test_case {
 
 // GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_UNARY(SIGMOID) + GGML_OP_MUL: the gated output norm of qwen4exp's
 // recurrent layers, rms_norm(x) * w * sigmoid(z) (C20); z_view puts a view node between the mul and the sigmoid
+// C308 (Q868): GGML_OP_GATED_DELTA_NET in the K-snapshot form (the fork's default rollback, LLAMA_RS_REPLAY unset), its
+// output compared whole: the attention rows and all K state snapshots (slot 0 the last token's state, slot s the state
+// s tokens back), with n_seq_tokens >= K so that every slot is written. GATED_DELTA_NET_STATE_ROWS covers the snapshots'
+// copy into the cache only at one token on CUDA (the copy of 2 or more slots is a strided 3-D view it does not take)
+struct test_gated_delta_net_snap : public test_case {
+    const int64_t head_count; // key heads
+    const int64_t head_size;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+    const int     v_repeat;
+    const int64_t K;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GATED_DELTA_NET_SNAP";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(head_count, head_size, n_seq_tokens, n_seqs, v_repeat, K);
+    }
+
+    test_gated_delta_net_snap(int64_t head_count = 16, int64_t head_size = 128, int64_t n_seq_tokens = 4,
+            int64_t n_seqs = 1, int v_repeat = 3, int64_t K = 4)
+        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), v_repeat(v_repeat),
+          K(K) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t S = head_size;
+        const int64_t H = head_count * v_repeat;
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, head_count, n_seq_tokens, n_seqs);
+        ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, head_count, n_seq_tokens, n_seqs);
+        ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, n_seq_tokens, n_seqs);
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_seq_tokens, n_seqs);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_seq_tokens, n_seqs);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, n_seqs);
+        ggml_set_name(g, "g");
+        ggml_set_name(beta, "beta");
+        q = ggml_l2_norm(ctx, q, 1e-6f);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+        ggml_tensor * out = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K);
+#pragma GCC diagnostic pop
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -20.0f, -1e-4f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// C308 (Q868): a Gated DeltaNet layer's beta and alpha products (one weight shape, the same activations) and their gates
+// in qwen4exp's order under GGML_CUDA_GDN_AB, which the CUDA backend runs as one launch:
+//   MUL_MAT ssm_beta, RESHAPE, SIGMOID; MUL_MAT ssm_alpha, RESHAPE, ADD ssm_dt, SOFTPLUS, MUL ssm_a
+struct test_gdn_ab : public test_case {
+    const ggml_type type;
+    const int64_t   n_embd;
+    const int64_t   n_heads;
+    const int64_t   n_tokens;
+
+    ggml_tensor * beta_out = nullptr;
+    ggml_tensor * gate_out = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDN_AB";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type, n_embd, n_heads, n_tokens);
+    }
+
+    // the products against the CPU's, whose BF16 dot rounds the activations to BF16 (as test_mul_mat)
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { beta_out, gate_out }; }
+
+    test_gdn_ab(ggml_type type = GGML_TYPE_BF16, int64_t n_embd = 2560, int64_t n_heads = 48, int64_t n_tokens = 1)
+        : type(type), n_embd(n_embd), n_heads(n_heads), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * wb = ggml_new_tensor_2d(ctx, type, n_embd, n_heads);
+        ggml_tensor * wa = ggml_new_tensor_2d(ctx, type, n_embd, n_heads);
+        ggml_tensor * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_heads);
+        ggml_tensor * a  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_heads);
+        ggml_set_name(x,  "x");
+        ggml_set_name(wb, "ssm_beta");
+        ggml_set_name(wa, "ssm_alpha");
+        ggml_set_name(dt, "ssm_dt");
+        ggml_set_name(a,  "ssm_a");
+
+        ggml_tensor * beta  = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, wb, x), 1, n_heads, n_tokens, 1);
+        ggml_tensor * alpha = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wa, x), n_heads, n_tokens, 1);
+        beta_out = ggml_sigmoid(ctx, beta);
+        ggml_set_name(beta_out, "beta_out");
+        if (mode == MODE_TEST && gf != nullptr) {
+            ggml_build_forward_expand(gf, beta_out);
+        }
+        gate_out = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
+        ggml_set_name(gate_out, "gate_out");
+        if (mode == MODE_TEST && gf != nullptr) {
+            ggml_build_forward_expand(gf, gate_out);
+        }
+        return ggml_add(ctx, ggml_sum(ctx, beta_out), ggml_sum(ctx, gate_out));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "ssm_a") == 0) {
+                init_tensor_uniform(t, -2.0f, -0.1f); // -exp(A_log)
+            } else if (strcmp(t->name, "ssm_dt") == 0) {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_gated_rms_norm : public test_case {
     const int64_t head_size;
     const int64_t n_head;
@@ -17457,6 +17588,38 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (int64_t n_tokens : { 1, 4, 5 }) {
         test_cases.emplace_back(new test_gated_delta_net_state_rows_replay(16, 128, n_tokens, 4, 2, 0, 3)); // Flash-Next's heads
+    }
+    // C308 (Q868): Flash-Next's 16 key and 48 value heads of 128 at a decode, the verify passes and past the 8 tokens the
+    // GGML_CUDA_GDN_FLOOR kernel stages at a time (9, 17 tokens; 12 replayed), and the beta and alpha block of
+    // GGML_CUDA_GDN_AB at 1 to 8 tokens with Flash-Next's 2,560 x 48 and a smaller shape
+    for (int64_t n_tokens : { 1, 2, 3, 4, 5, 8, 9, 17 }) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n_tokens, 1, 3));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n_tokens, 2, 3));
+    }
+    for (bool keep : { true, false }) {
+        for (int64_t n_tokens : { 1, 4, 9 }) {
+            test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, n_tokens, 2, 3, false, 12, keep));
+        }
+    }
+    for (int64_t n_tokens = 1; n_tokens <= 9; ++n_tokens) {
+        for (int64_t K : { 1, 4 }) {
+            if (K == 1 || n_tokens <= K) {
+                test_cases.emplace_back(new test_gated_delta_net_state_rows(48, 128, n_tokens, K, 0));
+            }
+        }
+        test_cases.emplace_back(new test_gdn_ab(GGML_TYPE_BF16, 2560, 48, n_tokens));
+        test_cases.emplace_back(new test_gdn_ab(GGML_TYPE_BF16, 1024, 16, n_tokens));
+    }
+    // the K-snapshot form at Flash-Next's heads (its MTP draft keeps four) and at head sizes 64 and 32 (the default kernel)
+    for (int64_t K : { 2, 4 }) {
+        for (int64_t n_tokens : { 2, 3, 4, 5, 8, 9, 17 }) {
+            if (n_tokens >= K) {
+                test_cases.emplace_back(new test_gated_delta_net_snap(16, 128, n_tokens, 1, 3, K));
+            }
+        }
+        test_cases.emplace_back(new test_gated_delta_net_snap(16, 128, 4, 2, 3, K));
+        test_cases.emplace_back(new test_gated_delta_net_snap(4, 64, 4, 1, 2, K));
+        test_cases.emplace_back(new test_gated_delta_net_snap(4, 32, 5, 2, 1, K));
     }
     for (int64_t n_tokens : { 33, 130, 512 }) {
         test_cases.emplace_back(new test_gdn_conv(640, 256, 128, 4, n_tokens, 1, 1));

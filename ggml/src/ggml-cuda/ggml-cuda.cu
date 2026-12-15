@@ -5944,6 +5944,86 @@ static bool ggml_cuda_attn_block_run(ggml_backend_cuda_context * cuda_ctx, const
     return true;
 }
 
+// C308 (Q868): a Gated DeltaNet layer's beta and alpha products and their gates (qwen4exp's build_layer_attn_linear,
+// in this order when GGML_CUDA_GDN_AB is set):
+//   MUL_MAT ssm_beta,  RESHAPE, SIGMOID                          beta
+//   MUL_MAT ssm_alpha, RESHAPE, ADD ssm_dt, SOFTPLUS, MUL ssm_a  gate
+// as one launch (ggml_cuda_mmvf_pascal_gdn_ab) instead of five, with the same values. Only the SIGMOID and the MUL
+// leave the block.
+//   GGML_CUDA_GDN_AB        0 off (default), 1 compute capability 6.1 only, 2 any NVIDIA GPU (testing)
+//   GGML_CUDA_GDN_AB_FAULT  1: a deliberate error in every gate (checks that the tests reach the fused launch)
+static bool ggml_cuda_gdn_ab_enabled(const int cc) {
+    static const int mode = [] {
+        const char * env = getenv("GGML_CUDA_GDN_AB");
+        return env ? atoi(env) : 0;
+    }();
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && (mode == 2 || (mode == 1 && cc == GGML_CUDA_CC_DP4A));
+}
+
+static bool ggml_cuda_gdn_ab_fault() {
+    static const bool fault = [] {
+        const char * env = getenv("GGML_CUDA_GDN_AB_FAULT");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return fault;
+}
+
+// Runs the block starting at node i as one launch; false (nothing launched) if it is not one or the kernel does not
+// take it. n_nodes: the block's nodes, the views between them included.
+static bool ggml_cuda_gdn_ab_run(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i,
+                                 int & n_nodes) {
+    ggml_tensor ** nodes = cgraph->nodes;
+    if (nodes[i]->op != GGML_OP_MUL_MAT || nodes[i]->src[0]->type != GGML_TYPE_BF16 ||
+            !cuda_ctx->stream_context().concurrent_events.empty() ||
+            !ggml_cuda_gdn_ab_enabled(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+        return false;
+    }
+
+    static constexpr int N = 8;
+    const ggml_op ops[N] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE,
+                             GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
+    int idxs[N];
+    int j = i;
+    for (int n = 0; n < N; ++n) {
+        // foreign views (none in qwen4exp's order) may sit between the block's nodes
+        while (n > 0 && j < cgraph->n_nodes && nodes[j]->op != ops[n] && ggml_cuda_is_view_or_noop(nodes[j])) {
+            j++;
+        }
+        if (j >= cgraph->n_nodes || nodes[j]->op != ops[n]) {
+            return false;
+        }
+        idxs[n] = j++;
+    }
+    ggml_tensor * mm_b = nodes[idxs[0]];
+    ggml_tensor * rs_b = nodes[idxs[1]];
+    ggml_tensor * sig  = nodes[idxs[2]];
+    ggml_tensor * mm_a = nodes[idxs[3]];
+    ggml_tensor * rs_a = nodes[idxs[4]];
+    ggml_tensor * add  = nodes[idxs[5]];
+    ggml_tensor * sp   = nodes[idxs[6]];
+    ggml_tensor * mul  = nodes[idxs[7]];
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || ggml_get_unary_op(sp) != GGML_UNARY_OP_SOFTPLUS ||
+            ggml_cuda_view_root(rs_b) != mm_b || sig->src[0] != rs_b ||
+            ggml_cuda_view_root(rs_a) != mm_a || mm_a->src[1] != mm_b->src[1] ||
+            add->src[0] != rs_a || add->src[1]->op != GGML_OP_NONE ||
+            sp->src[0] != add || mul->src[0] != sp || mul->src[1]->op != GGML_OP_NONE ||
+            !ggml_are_same_shape(add, rs_a) || !ggml_are_same_shape(sp, add) || !ggml_are_same_shape(mul, sp) ||
+            !ggml_are_same_shape(sig, rs_b) || ggml_nelements(add->src[1]) != add->ne[0] ||
+            ggml_nelements(mul->src[1]) != mul->ne[0]) {
+        return false;
+    }
+    const int outputs[] = { idxs[2], idxs[7] };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, N, ops, outputs, 2)) {
+        return false;
+    }
+    if (!ggml_cuda_mmvf_pascal_gdn_ab(mm_b, mm_a, add->src[1], mul->src[1], sig, mul, ggml_cuda_gdn_ab_fault(),
+                                      cuda_ctx->stream())) {
+        return false;
+    }
+    n_nodes = idxs[N - 1] - i + 1;
+    return true;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
@@ -5952,6 +6032,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    // a Gated DeltaNet layer's beta and alpha products and gates as one launch (GGML_CUDA_GDN_AB)
+    {
+        int n_block = 0;
+        if (ggml_cuda_gdn_ab_run(cuda_ctx, cgraph, i, n_block)) {
+            return n_block - 1;
+        }
+    }
 
     // an attention block's products, norms, RoPE and cache writes as two launches (GGML_CUDA_ATTN_BLOCK)
     {
