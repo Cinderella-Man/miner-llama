@@ -5636,6 +5636,7 @@ struct test_hc_read : public test_case {
     const bool    merged;
     const bool    fold;
 
+    ggml_tensor * out     = nullptr;
     ggml_tensor * inj_out = nullptr;
     ggml_tensor * r_out   = nullptr;
 
@@ -5739,6 +5740,8 @@ struct test_hc_read : public test_case {
 struct test_hc_write : public test_case {
     const int64_t n_embd;
     const int64_t n_tokens;
+
+    ggml_tensor * out = nullptr;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
