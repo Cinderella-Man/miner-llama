@@ -321,6 +321,17 @@ set_tests_properties(test-llama-context PROPERTIES
     FIXTURES_REQUIRED generate-models
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
+# the same cases with upstream's replay rollback (C1119: LLAMA_RS_REPLAY=1, off by default in the fork)
+llama_test(
+    test-llama-context
+    NAME test-llama-context-rs-replay
+    LABEL "main behavior backend"
+    ARGS --models "${MODEL_DIR}"
+)
+set_tests_properties(test-llama-context-rs-replay PROPERTIES
+    FIXTURES_REQUIRED generate-models
+    ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1;LLAMA_RS_REPLAY=1"
+)
 
 llama_build(test-fusion.cpp)
 

@@ -1090,6 +1090,221 @@ private:
     bool partial;
 };
 
+// C1119: the fork's checkpoints of a state whose last micro-batch is still pending. With LLAMA_RS_REPLAY=1 (upstream's
+// replay, #31669) a micro-batch of 2 to n_rs_seq + 1 tokens leaves its delta-net inputs pending (each cell's rs_pend and
+// its spk, spv and spgb rows) for the next micro-batch to replay, and a rollback keeps part of them. Unset, the same
+// steps leave the snapshot form's state. A verify of four tokens with two accepted, as an MTP step leaves it, then:
+// - the state filled into a device store without waiting, behind the verify (llama_state_seq_get_data_store_nowait),
+//   and with waiting (llama_state_seq_get_data_store) restores as from the host, bit for bit, and the host restore
+//   continues as a context that never restored, bit for bit; each store's host copy is the host blob, byte for byte
+// - an in-call fill (llama_state_seq_store_at) at the end of a pending micro-batch is the state of a call that ended
+//   there, byte for byte, and its restore continues as that call's restored state, bit for bit
+// A checkpoint that drops the pending rows or their count restores a state that replays other tokens (or none)
+struct case_store_pending : ctx_test {
+    explicit case_store_pending(bool partial_) : partial(partial_) {}
+
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return partial ? "store_pend_p" : "store_pend"; }
+
+    const char * description() const override {
+        return partial ? "partial states with a pending verify in device stores and in-call fills restore as from the host"
+                       : "whole states with a pending verify in device stores and in-call fills restore as from the host";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        constexpr uint32_t  n_rs     = 3; // an MTP draft of three: verify micro-batches of four tokens
+        constexpr llama_pos n_prompt = 20;
+        constexpr llama_pos n_verify = 4;
+        constexpr llama_pos n_keep   = 2; // the verify's tokens kept by the rollback
+        constexpr llama_pos n_cont   = 6;
+
+        const llama_pos p_keep = n_prompt + n_keep; // the first position after the kept tokens
+        const llama_pos p_cut  = p_keep + n_verify; // the in-call fill's cut
+
+        const llama_state_seq_flags flags = partial ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : LLAMA_STATE_SEQ_FLAGS_NONE;
+
+        ctx_opts opts;
+        opts.n_ctx     = 256;
+        opts.n_batch   = 64;
+        opts.n_ubatch  = 16;
+        opts.n_seq_max = 1;
+        opts.n_rs_seq  = n_rs;
+
+        auto ctx     = mr.ctx(opts);
+        auto ctx_ref = mr.ctx(opts);
+        if (!ctx || !ctx_ref) {
+            return case_result::fail();
+        }
+        if (llama_n_rs_seq(ctx.get()) < n_rs) {
+            return case_result::skip("n_rs_seq is disabled");
+        }
+
+        llama_tokens tokens;
+        for (llama_pos pos = 0; pos < p_cut + n_cont; ++pos) {
+            tokens.push_back(gen_token(n_vocab, 0, pos));
+        }
+
+        llama_context * lctx = ctx.get();
+
+        using run_logits = std::vector<std::vector<float>>;
+
+        // decode [p0, p1) of seq 0 one token at a time, with the logits after each
+        const auto run_seq = [&](llama_context * c, llama_pos p0, llama_pos p1, run_logits & out) {
+            out.clear();
+            for (llama_pos pos = p0; pos < p1; ++pos) {
+                std::vector<float> logits;
+                if (!decode_one(c, tokens[pos], pos, 0) || !get_current_logits(c, logits)) {
+                    return false;
+                }
+                out.push_back(std::move(logits));
+            }
+            return true;
+        };
+
+        const auto bitwise_equal = [](const run_logits & a, const run_logits & b) {
+            if (a.size() != b.size() || a.empty()) {
+                return false;
+            }
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (a[i].size() != b[i].size() || memcmp(a[i].data(), b[i].data(), a[i].size()*sizeof(float)) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        const auto nmse = [](const run_logits & a, const run_logits & b) {
+            logits_diff diff;
+            for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+                diff.add(a[i].data(), b[i].data(), std::min(a[i].size(), b[i].size()));
+            }
+            return diff.nmse();
+        };
+
+        // as the server restores a checkpoint at p: its state, then the positions from p on removed
+        const auto trim = [&](llama_context * c, llama_pos p) {
+            return llama_memory_seq_rm(llama_get_memory(c), 0, p, -1);
+        };
+
+        const auto store_save = [&](int32_t store, bool nowait, std::vector<uint8_t> & meta) {
+            meta.resize(llama_state_seq_get_size_ext(lctx, 0, flags | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
+            const size_t n = nowait ? llama_state_seq_get_data_store_nowait(lctx, meta.data(), meta.size(), 0, store, flags)
+                                    : llama_state_seq_get_data_store       (lctx, meta.data(), meta.size(), 0, store, flags);
+            return n > 0 && n == meta.size();
+        };
+
+        const auto store_load = [&](int32_t store, const std::vector<uint8_t> & meta) {
+            return llama_state_seq_set_data_store(lctx, meta.data(), meta.size(), 0, store, flags) == meta.size();
+        };
+
+        const auto store_copy = [&](int32_t store, const std::vector<uint8_t> & meta, std::vector<uint8_t> & out) {
+            out.resize(llama_state_seq_store_get_size_host(lctx, 0, store));
+            return !out.empty() &&
+                llama_state_seq_store_get_data_host(lctx, meta.data(), meta.size(), out.data(), out.size(), 0, store) == out.size();
+        };
+
+        // the prompt, then a verify of four tokens of which the rollback keeps two (its outputs are not read, so the
+        // verify can still be queued when the no-wait fill below runs)
+        const auto verify_step = [&](llama_context * c) {
+            return decode_seq(c, tokens, 0, n_prompt, 0, false) &&
+                   decode_seq(c, tokens, n_prompt, n_prompt + n_verify, 0, true) &&
+                   trim(c, p_keep);
+        };
+        CTX_REQUIRE(verify_step(lctx), "the verify step or its rollback failed");
+
+        // the checkpoint after the rollback: in store 1 without waiting, on the host, and in store 0 with waiting
+        std::vector<uint8_t> meta1;
+        std::vector<uint8_t> host0;
+        std::vector<uint8_t> meta0;
+        CTX_REQUIRE(store_save(1, true,  meta1), "the no-wait fill of store 1 failed");
+        CTX_REQUIRE(get_seq_state(lctx, 0, flags, host0), "host save failed");
+        CTX_REQUIRE(store_save(0, false, meta0), "the fill of store 0 failed");
+
+        std::vector<uint8_t> copy0;
+        std::vector<uint8_t> copy1;
+        CTX_REQUIRE(store_copy(0, meta0, copy0), "host copy of store 0 failed");
+        CTX_REQUIRE(blobs_equal(host0, copy0), "the host copy of store 0 differs from the host state");
+        CTX_REQUIRE(store_copy(1, meta1, copy1), "host copy of store 1 failed");
+        CTX_REQUIRE(blobs_equal(host0, copy1), "the host copy of store 1 differs from the host state");
+
+        // the live continuation, then each checkpoint restored and continued
+        run_logits live;
+        run_logits from_host;
+        run_logits from_store;
+        run_logits from_nowait;
+        CTX_REQUIRE(run_seq(lctx, p_keep, p_keep + n_cont, live), "the live continuation failed");
+
+        CTX_REQUIRE(set_seq_state(lctx, 0, flags, host0) && trim(lctx, p_keep), "host restore failed");
+        CTX_REQUIRE(run_seq(lctx, p_keep, p_keep + n_cont, from_host), "decode after the host restore failed");
+
+        CTX_REQUIRE(store_load(0, meta0) && trim(lctx, p_keep), "store 0 restore failed");
+        CTX_REQUIRE(run_seq(lctx, p_keep, p_keep + n_cont, from_store), "decode after the store 0 restore failed");
+
+        CTX_REQUIRE(store_load(1, meta1) && trim(lctx, p_keep), "store 1 restore failed");
+        CTX_REQUIRE(run_seq(lctx, p_keep, p_keep + n_cont, from_nowait), "decode after the store 1 restore failed");
+
+        CTX_REQUIRE(bitwise_equal(from_host, from_store),  "the store 0 restore continues with other logits than the host restore");
+        CTX_REQUIRE(bitwise_equal(from_host, from_nowait), "the store 1 restore continues with other logits than the host restore");
+        TLOG_INF("%s: restore vs the live state, nmse = %.3e\n", __func__, nmse(live, from_host));
+        CTX_REQUIRE(nmse(live, from_host) <= NMSE_THRESHOLD, "the restored state does not follow the live one");
+
+        // the live continuation of a context that never restored, bit for bit (as case_rollback compares a restore
+        // into a fresh context): on the small random models a few dropped pending tokens can move the logits by less
+        // than the threshold above
+        run_logits live_ref;
+        CTX_REQUIRE(verify_step(ctx_ref.get()), "the reference's verify step failed");
+        CTX_REQUIRE(run_seq(ctx_ref.get(), p_keep, p_keep + n_cont, live_ref), "the reference's live continuation failed");
+        CTX_REQUIRE(bitwise_equal(live_ref, from_host), "the restored state does not continue as a live one, bit for bit");
+
+        // the in-call fill: from the checkpoint, one call of the next n_verify tokens and n_cont more, filled after the
+        // first n_verify (a micro-batch of four: it replays the two kept tokens and stays pending). The reference: the
+        // same restore, then calls ending at the cut and at the end, and its state at the cut restored and continued
+        std::vector<uint8_t> host_cut;
+        std::vector<float>   logits_end;
+        run_logits           ref_rst;
+        CTX_REQUIRE(set_seq_state(ctx_ref.get(), 0, flags, host0) && trim(ctx_ref.get(), p_keep), "the reference's restore failed");
+        CTX_REQUIRE(decode_seq(ctx_ref.get(), tokens, p_keep, p_cut, 0, false), "the reference's call to the cut failed");
+        CTX_REQUIRE(get_seq_state(ctx_ref.get(), 0, flags, host_cut), "the reference's state at the cut was not read");
+        CTX_REQUIRE(decode_seq(ctx_ref.get(), tokens, p_cut, p_cut + n_cont, 0, true) && get_current_logits(ctx_ref.get(), logits_end),
+                    "the reference's call to the end failed");
+        CTX_REQUIRE(set_seq_state(ctx_ref.get(), 0, flags, host_cut) && trim(ctx_ref.get(), p_cut), "the reference's restore at the cut failed");
+        CTX_REQUIRE(run_seq(ctx_ref.get(), p_cut, p_cut + n_cont, ref_rst), "the reference's decode after its restore at the cut failed");
+
+        CTX_REQUIRE(set_seq_state(lctx, 0, flags, host0) && trim(lctx, p_keep), "the restore before the call with a fill failed");
+        llama_state_seq_store_at(lctx, 0, 2, (uint32_t) n_verify, flags);
+        CTX_REQUIRE(decode_seq(lctx, tokens, p_keep, p_cut + n_cont, 0, true), "the call with a fill failed");
+
+        std::vector<float> logits_at;
+        CTX_REQUIRE(get_current_logits(lctx, logits_at) && logits_at.size() == logits_end.size() &&
+                    memcmp(logits_at.data(), logits_end.data(), logits_at.size()*sizeof(float)) == 0,
+                    "the call with a fill ends with other logits than the cut calls");
+
+        std::vector<uint8_t> blob2(llama_state_seq_store_at_get(lctx, nullptr, 0, 0, 2, nullptr, nullptr));
+        CTX_REQUIRE(!blob2.empty() && llama_state_seq_store_at_get(lctx, blob2.data(), blob2.size(), 0, 2, nullptr, nullptr) == blob2.size(),
+                    "no fill at the cut");
+        std::vector<uint8_t> copy2;
+        CTX_REQUIRE(store_copy(2, blob2, copy2), "host copy of the fill failed");
+        CTX_REQUIRE(blobs_equal(copy2, host_cut), "the fill at the cut is not the state of a call that ended there");
+
+        run_logits from_fill;
+        CTX_REQUIRE(store_load(2, blob2) && trim(lctx, p_cut), "the restore of the fill failed");
+        CTX_REQUIRE(run_seq(lctx, p_cut, p_cut + n_cont, from_fill), "decode after the restore of the fill failed");
+        CTX_REQUIRE(bitwise_equal(from_fill, ref_rst), "the restored fill does not continue as the reference's restored state");
+
+        const char * replay = getenv("LLAMA_RS_REPLAY");
+        TLOG_INF("%s: LLAMA_RS_REPLAY=%s, state %zu bytes, restore vs live nmse %.3e\n", __func__,
+                replay ? replay : "", host0.size(), nmse(live, from_host));
+
+        return case_result::pass();
+    }
+
+private:
+    bool partial;
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -1105,6 +1320,8 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_store_at>(true));
     cases.push_back(std::make_unique<case_store_nowait>(false));
     cases.push_back(std::make_unique<case_store_nowait>(true));
+    cases.push_back(std::make_unique<case_store_pending>(false));
+    cases.push_back(std::make_unique<case_store_pending>(true));
 
     return cases;
 }

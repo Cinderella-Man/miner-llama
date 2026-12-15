@@ -6452,6 +6452,190 @@ struct test_gated_delta_net_state_rows : public test_case {
     }
 };
 
+// C1119: the state read in place with upstream's replay (#31669, LLAMA_RS_REPLAY=1), as build_rs and
+// build_recurrent_attn_replay make the graph: GET_ROWS of the state and of the pending k, v, gates and betas from their
+// cache rows, GGML_OP_GATED_DELTA_NET with the replay inputs (replay n_rep pending tokens, then the new ones), the CPY of
+// its state into the cache row (the state after the replay when the ubatch stays pending, else the final one), then the
+// CPYs of the new tokens' inputs into the pending rows. The backend may read the state row in place (C19) and fuse the
+// copies; src_row as test_gated_delta_net_state_rows (0 the row written, 1 another cell's)
+struct test_gated_delta_net_state_rows_replay : public test_case {
+    const int64_t head_count;
+    const int64_t head_size;
+    const int64_t n_seq_tokens;
+    const int64_t n_pend;
+    const int32_t n_rep;
+    const int     src_row;
+    const int     v_repeat;
+
+    std::vector<ggml_tensor *> check_nodes;
+
+    static constexpr int64_t mem_size = 3;
+    static constexpr int64_t kv_head  = 1;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GATED_DELTA_NET_STATE_ROWS";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(head_count, head_size, n_seq_tokens, n_pend, n_rep, src_row, v_repeat);
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return check_nodes; }
+
+    test_gated_delta_net_state_rows_replay(int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 4,
+            int64_t n_pend = 4, int32_t n_rep = 2, int src_row = 0, int v_repeat = 1)
+        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_pend(n_pend), n_rep(n_rep),
+          src_row(src_row), v_repeat(v_repeat) {}
+
+    // the model's rule (rs_replay_keep): a ubatch of 2 to n_pend tokens stays pending
+    bool keep() const { return n_seq_tokens >= 2 && n_seq_tokens <= n_pend; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t S   = head_size;
+        const int64_t H_k = head_count;
+        const int64_t H   = head_count * v_repeat; // value heads
+        const int64_t D   = S * S * H;
+
+        check_nodes.clear();
+
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D,              mem_size);
+        ggml_tensor * spk   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S * H_k * n_pend, mem_size);
+        ggml_tensor * spv   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S * H * n_pend, mem_size);
+        ggml_tensor * spgb  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H * 2 * n_pend, mem_size);
+        ggml_tensor * ids   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_tensor * rep   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_set_name(cache, "cache");
+        ggml_set_name(spk,   "spk");
+        ggml_set_name(spv,   "spv");
+        ggml_set_name(spgb,  "spgb");
+        ggml_set_name(ids,   "ids");
+        ggml_set_name(rep,   "n_rep");
+
+        // build_rs: one gathered row, its view, then the reshape of build_layer_attn_linear
+        ggml_tensor * rows  = ggml_get_rows(ctx, cache, ids);
+        ggml_tensor * state = ggml_reshape_4d(ctx, ggml_view_2d(ctx, rows, D, 1, rows->nb[1], 0), S, S, H, 1);
+
+        ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H_k, n_seq_tokens, 1);
+        ggml_tensor * k    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H_k, n_seq_tokens, 1);
+        ggml_tensor * v    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, n_seq_tokens, 1);
+        ggml_tensor * g    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_seq_tokens, 1);
+        ggml_tensor * beta = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_seq_tokens, 1);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        ggml_set_name(g, "g");
+        ggml_set_name(beta, "beta");
+        q = ggml_l2_norm(ctx, q, 1e-6f);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+
+        // the pending inputs of the cells as 4D views ([S, H, n_pend, cells], the gates then the betas), and the ubatch
+        // cell's gathered by the same ids (build_recurrent_attn_replay's gather)
+        ggml_tensor * ck  = ggml_reshape_4d(ctx, spk,  S, H_k,   n_pend, mem_size);
+        ggml_tensor * cv  = ggml_reshape_4d(ctx, spv,  S, H,     n_pend, mem_size);
+        ggml_tensor * cgb = ggml_reshape_4d(ctx, spgb, 1, H, 2 * n_pend, mem_size);
+        const auto gather = [&](ggml_tensor * t, ggml_tensor * c) {
+            return ggml_reshape_4d(ctx, ggml_get_rows(ctx, t, ids), c->ne[0], c->ne[1], c->ne[2], 1);
+        };
+        ggml_tensor * pk  = gather(spk,  ck);
+        ggml_tensor * pv  = gather(spv,  cv);
+        ggml_tensor * pgb = gather(spgb, cgb);
+
+        ggml_tensor * gdn_out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk, pv, pgb, rep, keep());
+
+        ggml_tensor * attn = ggml_view_4d(ctx, gdn_out, S, H, n_seq_tokens, 1,
+                ggml_row_size(GGML_TYPE_F32, S), ggml_row_size(GGML_TYPE_F32, S * H),
+                ggml_row_size(GGML_TYPE_F32, S * H * n_seq_tokens), 0);
+
+        // the state into the cache row of the ubatch cell
+        ggml_tensor * new_state = ggml_view_2d(ctx, gdn_out, D, 1, ggml_row_size(GGML_TYPE_F32, D),
+                ggml_row_size(GGML_TYPE_F32, S * H * n_seq_tokens));
+        ggml_tensor * state_dst = ggml_view_2d(ctx, cache, D, 1, cache->nb[1], kv_head * cache->nb[1]);
+        check_nodes.push_back(ggml_cpy(ctx, new_state, state_dst));
+        // in the model graph's order: the gdn, its state cpy, then the four input cpys, with no node between them
+        if (mode == MODE_TEST && gf != nullptr) {
+            ggml_build_forward_expand(gf, check_nodes.back());
+        }
+
+        // the new tokens' inputs into the pending rows (a longer ubatch stores its first n_pend tokens)
+        const int64_t n_st = std::min(n_seq_tokens, n_pend);
+        const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
+            ggml_tensor * x_st = ggml_view_4d(ctx, x, x->ne[0], x->ne[1], n_st, 1, x->nb[1], x->nb[2], x->nb[3], 0);
+            ggml_tensor * dst  = ggml_view_4d(ctx, c, x->ne[0], x->ne[1], n_st, 1, c->nb[1], c->nb[2], c->nb[3],
+                    kv_head * c->nb[3] + t0 * c->nb[2]);
+            check_nodes.push_back(ggml_cpy(ctx, x_st, dst));
+            if (mode == MODE_TEST && gf != nullptr) {
+                ggml_build_forward_expand(gf, check_nodes.back());
+            }
+        };
+        store(k,    ck,  0);
+        store(v,    cv,  0);
+        store(g,    cgb, 0);
+        store(beta, cgb, n_pend);
+
+        ggml_tensor * y = ggml_scale(ctx, attn, 1.0f);
+        check_nodes.push_back(y);
+
+        // the cpys come first, right after the gdn, as in the model graph
+        ggml_tensor * out = ggml_sum(ctx, check_nodes[0]);
+        for (size_t i = 1; i < check_nodes.size(); ++i) {
+            out = ggml_add(ctx, out, ggml_sum(ctx, check_nodes[i]));
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x1119);
+        const int64_t S = head_size;
+        const int64_t H = head_count * v_repeat; // value heads
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "ids") == 0) {
+                const int32_t row = test_recurrent_src_row(src_row, mem_size, kv_head, 1);
+                ggml_backend_tensor_set(t, &row, 0, sizeof(row));
+            } else if (strcmp(t->name, "n_rep") == 0) {
+                ggml_backend_tensor_set(t, &n_rep, 0, sizeof(n_rep));
+            } else if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -20.0f, -1e-4f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else if (strcmp(t->name, "v") == 0) {
+                init_tensor_uniform(t, -0.3f, 5.0f);
+            } else if (strcmp(t->name, "cache") == 0) {
+                init_tensor_uniform(t, -0.5f, 0.5f);
+            } else if (strcmp(t->name, "spk") == 0) {
+                // unit rows, as the l2 norm leaves the stored k
+                std::vector<float> data(ggml_nelements(t));
+                std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+                for (int64_t i = 0; i < ggml_nelements(t)/S; ++i) {
+                    float n2 = 0.0f;
+                    for (int64_t j = 0; j < S; ++j) { data[i*S + j] = u(rng); n2 += data[i*S + j]*data[i*S + j]; }
+                    for (int64_t j = 0; j < S; ++j) { data[i*S + j] /= sqrtf(n2); }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "spv") == 0) {
+                init_tensor_uniform(t, -2.0f, 2.0f);
+            } else if (strcmp(t->name, "spgb") == 0) {
+                // per cell: the gates of the n_pend tokens (< 0), then their betas in [0, 1]
+                std::vector<float> data(ggml_nelements(t));
+                std::uniform_real_distribution<float> u(0.0f, 1.0f);
+                for (int64_t c = 0; c < mem_size; ++c) {
+                    for (int64_t r = 0; r < 2*n_pend; ++r) {
+                        for (int64_t h = 0; h < H; ++h) {
+                            data[(c*2*n_pend + r)*H + h] = r < n_pend ? -20.0f*u(rng) - 1e-4f : u(rng);
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GDN_CONV
 struct test_gdn_conv : public test_case {
     const int64_t channels;
@@ -17259,6 +17443,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gated_rms_norm(128, 48, n_tokens, false));
         test_cases.emplace_back(new test_gated_rms_norm(128, 48, n_tokens, true));
         test_cases.emplace_back(new test_gated_rms_norm(64, 4, n_tokens, true));
+    }
+    // C1119: the same state read with upstream's replay (LLAMA_RS_REPLAY=1, n_rs_seq 3: four pending tokens), at a
+    // decode, a verify of 2-4 tokens (pending after it), longer ubatches and a prefill; 0, 2 or 4 tokens replayed first
+    for (int64_t n_tokens : { 1, 2, 3, 4, 5, 8, 33 }) {
+        for (int src_row = 0; src_row < 2; ++src_row) {
+            for (int32_t n_rep : { 0, 2, 4 }) {
+                test_cases.emplace_back(new test_gated_delta_net_state_rows_replay(4, 32,  n_tokens, 4, n_rep, src_row));
+                test_cases.emplace_back(new test_gated_delta_net_state_rows_replay(4, 64,  n_tokens, 4, n_rep, src_row));
+                test_cases.emplace_back(new test_gated_delta_net_state_rows_replay(8, 128, n_tokens, 4, n_rep, src_row));
+            }
+        }
+    }
+    for (int64_t n_tokens : { 1, 4, 5 }) {
+        test_cases.emplace_back(new test_gated_delta_net_state_rows_replay(16, 128, n_tokens, 4, 2, 0, 3)); // Flash-Next's heads
     }
     for (int64_t n_tokens : { 33, 130, 512 }) {
         test_cases.emplace_back(new test_gdn_conv(640, 256, 128, 4, n_tokens, 1, 1));
