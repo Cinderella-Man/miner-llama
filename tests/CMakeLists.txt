@@ -316,10 +316,13 @@ llama_test(
     LABEL "main behavior backend"
     ARGS --models "${MODEL_DIR}"
 )
-# abort on graph reallocations that the initial reserve should have covered
+# abort on graph reallocations that the initial reserve should have covered; the two runs of test-llama-context share
+# their working folder and name each model's state file and captured log after the model alone, so they never run at
+# the same time (RESOURCE_LOCK; C1250: with ctest -j they read each other's files)
 set_tests_properties(test-llama-context PROPERTIES
     FIXTURES_REQUIRED generate-models
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
+    RESOURCE_LOCK test-llama-context-files
 )
 # the same cases with upstream's replay rollback (C1119: LLAMA_RS_REPLAY=1, off by default in the fork)
 llama_test(
@@ -331,6 +334,7 @@ llama_test(
 set_tests_properties(test-llama-context-rs-replay PROPERTIES
     FIXTURES_REQUIRED generate-models
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1;LLAMA_RS_REPLAY=1"
+    RESOURCE_LOCK test-llama-context-files
 )
 
 llama_build(test-fusion.cpp)
