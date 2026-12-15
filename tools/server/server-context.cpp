@@ -6636,7 +6636,7 @@ private:
 
                         // C738: the verify pass prepared while the last drafting pass runs (C624: not while the
                         // lookahead decides the draft's length after drafting)
-                        if (verify_prepare > 0 && !la_on) {
+                        if (verify_prepare > 0 && la_w == 0) {
                             server_slot * ps = &slot;
                             common_speculative_get_draft_params(spec.get(), slot.id).last_pass = [this, ps]() {
                                 verify_prepare_last_pass(*ps);
