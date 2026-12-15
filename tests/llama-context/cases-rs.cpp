@@ -1095,8 +1095,8 @@ private:
 // its spk, spv and spgb rows) for the next micro-batch to replay, and a rollback keeps part of them. Unset, the same
 // steps leave the snapshot form's state. A verify of four tokens with two accepted, as an MTP step leaves it, then:
 // - the state filled into a device store without waiting, behind the verify (llama_state_seq_get_data_store_nowait),
-//   and with waiting (llama_state_seq_get_data_store) restores as from the host, bit for bit, and follows the live
-//   state; each store's host copy is the host blob, byte for byte
+//   and with waiting (llama_state_seq_get_data_store) restores as from the host, bit for bit, and the host restore
+//   continues as a context that never restored, bit for bit; each store's host copy is the host blob, byte for byte
 // - an in-call fill (llama_state_seq_store_at) at the end of a pending micro-batch is the state of a call that ended
 //   there, byte for byte, and its restore continues as that call's restored state, bit for bit
 // A checkpoint that drops the pending rows or their count restores a state that replays other tokens (or none)
@@ -1251,13 +1251,20 @@ struct case_store_pending : ctx_test {
         TLOG_INF("%s: restore vs the live state, nmse = %.3e\n", __func__, nmse(live, from_host));
         CTX_REQUIRE(nmse(live, from_host) <= NMSE_THRESHOLD, "the restored state does not follow the live one");
 
+        // the live continuation of a context that never restored, bit for bit (as case_rollback compares a restore
+        // into a fresh context): on the small random models a few dropped pending tokens can move the logits by less
+        // than the threshold above
+        run_logits live_ref;
+        CTX_REQUIRE(verify_step(ctx_ref.get()), "the reference's verify step failed");
+        CTX_REQUIRE(run_seq(ctx_ref.get(), p_keep, p_keep + n_cont, live_ref), "the reference's live continuation failed");
+        CTX_REQUIRE(bitwise_equal(live_ref, from_host), "the restored state does not continue as a live one, bit for bit");
+
         // the in-call fill: from the checkpoint, one call of the next n_verify tokens and n_cont more, filled after the
         // first n_verify (a micro-batch of four: it replays the two kept tokens and stays pending). The reference: the
         // same restore, then calls ending at the cut and at the end, and its state at the cut restored and continued
         std::vector<uint8_t> host_cut;
         std::vector<float>   logits_end;
         run_logits           ref_rst;
-        CTX_REQUIRE(verify_step(ctx_ref.get()), "the reference's verify step failed");
         CTX_REQUIRE(set_seq_state(ctx_ref.get(), 0, flags, host0) && trim(ctx_ref.get(), p_keep), "the reference's restore failed");
         CTX_REQUIRE(decode_seq(ctx_ref.get(), tokens, p_keep, p_cut, 0, false), "the reference's call to the cut failed");
         CTX_REQUIRE(get_seq_state(ctx_ref.get(), 0, flags, host_cut), "the reference's state at the cut was not read");
