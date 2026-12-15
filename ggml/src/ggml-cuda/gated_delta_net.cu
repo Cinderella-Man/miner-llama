@@ -894,8 +894,6 @@ static void ggml_cuda_op_gated_delta_net_impl(
             GDN_FLOOR_LAUNCH(false, false);
         }
 #undef GDN_FLOOR_LAUNCH
-#undef GDN_LAUNCH
-#undef GDN_LAUNCH_N
         return;
     }
 
