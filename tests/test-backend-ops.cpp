@@ -5623,6 +5623,152 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
 };
 
 
+// qwen4exp's hyper-connection read as the model builds it with the fused DSV4 HC ops: RMS_NORM, MUL(w_norm), the BF16
+// down product (merged with the inject rows, or the inject product on its own before it, as qwen4exp orders it under
+// GGML_CUDA_HC_FUSED), SCALE, SILU, the BF16 up product and DSV4_HC_PRE; fold: after the previous half's write
+// (SIGMOID, SCALE, DSV4_HC_POST). GGML_CUDA_HC_FUSED=2 runs the chain as two kernels on any NVIDIA GPU (C21, Q439).
+// The output is CONCAT(inject, mixed), which puts the nodes in the model's order; the inject rows and R' are also
+// compared on their own.
+struct test_hc_read : public test_case {
+    const int64_t n_embd;
+    const int64_t n_lo;
+    const int64_t n_tokens;
+    const bool    merged;
+    const bool    fold;
+
+    ggml_tensor * out     = nullptr;
+    ggml_tensor * inj_out = nullptr;
+    ggml_tensor * r_out   = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_READ";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(n_embd, n_lo, n_tokens, merged, fold);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        std::vector<ggml_tensor *> v = { out, inj_out };
+        if (r_out) {
+            v.push_back(r_out);
+        }
+        return v;
+    }
+
+    // the CPU rounds a BF16 product's activations to BF16, as in test_mul_mat
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_hc_read(int64_t n_embd = 2560, int64_t n_lo = 320, int64_t n_tokens = 1, bool merged = false, bool fold = true)
+        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens), merged(merged), fold(fold) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc = 4;
+        const int64_t D  = hc * n_embd;
+
+        ggml_tensor * R = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(R, "residual");
+
+        if (fold) {
+            ggml_tensor * bo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_name(bo, "block_out");
+            ggml_tensor * prev = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, n_tokens);
+            ggml_set_name(prev, "prev_lo_inject");
+            ggml_tensor * inj = ggml_view_2d(ctx, prev, hc, n_tokens, prev->nb[1], n_lo * ggml_element_size(prev));
+            ggml_tensor * w = ggml_scale(ctx, ggml_sigmoid(ctx, inj), 2.0f);
+            R = ggml_dsv4_hc_post(ctx, bo, R, w, nullptr);
+            ggml_set_name(R, "r_out");
+            r_out = R;
+        }
+
+        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_set_name(w_norm, "w_norm");
+        ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, R, 1e-6f), w_norm);
+        xn = ggml_reshape_2d(ctx, xn, D, n_tokens);
+
+        ggml_tensor * lo = nullptr;
+        if (merged) {
+            ggml_tensor * w_di = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, D, n_lo + hc);
+            ggml_set_name(w_di, "w_down_inject");
+            inj_out = ggml_scale(ctx, ggml_mul_mat(ctx, w_di, xn), 1.0f / (float) hc);
+            lo = ggml_view_2d(ctx, inj_out, n_lo, n_tokens, inj_out->nb[1], 0);
+        } else {
+            ggml_tensor * w_i = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, D, hc);
+            ggml_set_name(w_i, "w_inject");
+            ggml_tensor * w_d = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, D, n_lo);
+            ggml_set_name(w_d, "w_down");
+            inj_out = ggml_scale(ctx, ggml_mul_mat(ctx, w_i, xn), 1.0f / (float) hc);
+            lo = ggml_scale(ctx, ggml_mul_mat(ctx, w_d, xn), 1.0f / (float) hc);
+        }
+        ggml_set_name(inj_out, "inject");
+        lo = ggml_silu(ctx, lo);
+
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, n_lo, D);
+        ggml_set_name(w_up, "w_up");
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
+
+        ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx,
+                ggml_reshape_3d(ctx, xn,   n_embd, hc, n_tokens),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f / (float) hc);
+        ggml_set_name(mixed, "mixed");
+
+        out = ggml_concat(ctx, inj_out, mixed, 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_BF16) {
+                // weights of the products' scale, so that the SILU and the sigmoid gate are not saturated
+                const float s = 1.7f / sqrtf((float) t->ne[0]);
+                init_tensor_uniform(t, -s, s);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// the previous half's write with no read after it (the last layer's, or a card's last): SIGMOID, SCALE, DSV4_HC_POST,
+// one launch under GGML_CUDA_HC_FUSED
+struct test_hc_write : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+
+    ggml_tensor * out = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_WRITE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_embd, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_hc_write(int64_t n_embd = 2560, int64_t n_tokens = 1) : n_embd(n_embd), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc = 4;
+        ggml_tensor * R    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_tensor * bo   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * prev = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 320 + hc, n_tokens);
+        ggml_tensor * inj  = ggml_view_2d(ctx, prev, hc, n_tokens, prev->nb[1], 320 * ggml_element_size(prev));
+        ggml_tensor * w    = ggml_scale(ctx, ggml_sigmoid(ctx, inj), 2.0f);
+        out = ggml_dsv4_hc_post(ctx, bo, R, w, nullptr);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_SSM_CONV
 struct test_ssm_conv : public test_case {
     const ggml_type type;
@@ -13629,6 +13775,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
+
+    // the hyper-connection read of Swift Qwen3.8-Flash-Next (n_embd 2560, low rank 320; separate inject matrices) and of
+    // a file with merged ones, 1-8 tokens and one past the fused kernels' limit (GGML_CUDA_HC_FUSED, C21)
+    for (bool merged : {false, true}) {
+        for (bool fold : {true, false}) {
+            for (int64_t nt : {1, 2, 3, 4, 5, 8, 9}) {
+                test_cases.emplace_back(new test_hc_read(2560, 320, nt, merged, fold));
+            }
+            for (int64_t nt : {1, 4}) {
+                test_cases.emplace_back(new test_hc_read(512, 64, nt, merged, fold));
+            }
+        }
+    }
+    for (int64_t nt : {1, 4, 9}) {
+        test_cases.emplace_back(new test_hc_write(2560, nt));
+    }
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)

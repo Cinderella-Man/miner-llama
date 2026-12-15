@@ -73,6 +73,7 @@
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/gdn-fused.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
+#include "ggml-cuda/hc-fused.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -6058,6 +6059,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (!ggml_cuda_moe_persistent_check_mode()) {
                 return layer.n_nodes - 1;
             }
+        }
+    }
+
+    // qwen4exp's hyper-connection read in two kernels, the previous half's write folded in (GGML_CUDA_HC_FUSED, C21)
+    if ((node->op == GGML_OP_UNARY || node->op == GGML_OP_RMS_NORM) && cuda_ctx->stream_context().concurrent_events.empty()) {
+        const int n_hc = ggml_cuda_hc_fused_try(*cuda_ctx, cgraph, i);
+        if (n_hc > 0) {
+            return n_hc;
         }
     }
 
