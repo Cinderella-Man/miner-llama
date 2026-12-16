@@ -69,3 +69,18 @@ static inline bool ggml_cuda_mmid_glu_unfused_here() {
     return ggml_cuda_mmid_glu_unfuse_mode() == 1 &&
            ggml_cuda_info().devices[ggml_cuda_get_device()].cc < GGML_CUDA_CC_VOLTA;
 }
+
+// Miner Llama: upstream b13338's one-thread-per-row soft_max and sum_rows for rows of at most 8 values (#33187) only with
+// GGML_CUDA_SHORT_ROWS=1: they sum in another order than the warp kernels (Flash-Next's hyper-connection weights are
+// rows of 4), which changes a release file's replies on a P106
+static inline bool ggml_cuda_short_rows_enabled() {
+    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_SHORT_ROWS", 0) != 0;
+    return enabled;
+}
+
+// Miner Llama: upstream b13338's fusion of the hyper-connection pre/post weights (MUL, ADD, SIGMOID, SCALE; #34052) and the
+// HC_PRE that computes them itself (#34207) only with GGML_CUDA_HC_UP_FUSE=1
+static inline bool ggml_cuda_hc_up_fuse_enabled() {
+    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_HC_UP_FUSE", 0) != 0;
+    return enabled;
+}
