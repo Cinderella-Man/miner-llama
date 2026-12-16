@@ -362,7 +362,8 @@ public:
             slot_info_vec_t sinfos_raw_swa_write,
             slot_info_vec_t sinfos_raw_swa_read,
             std::vector<llama_ubatch> ubatches,
-            std::vector<llama_ubatch> ubatches_raw);
+            std::vector<llama_ubatch> ubatches_raw,
+            const std::vector<llama_pos> & cut_pos = {});
 
     virtual ~llama_kv_cache_dsv4_context();
 
@@ -438,6 +439,8 @@ private:
 
     llama_kv_cache_dsv4 * kv = nullptr;
 
-    std::vector<llama_pos> output_pos;
-    std::vector<llama_pos> p_min;
+    // C1251: per segment between the call's micro-batch cuts, and each micro-batch's segment
+    std::vector<std::vector<llama_pos>> output_pos;
+    std::vector<std::vector<llama_pos>> p_min;
+    std::vector<uint32_t>               seg_of_ubatch;
 };

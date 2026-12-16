@@ -1497,6 +1497,14 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
     const bool comp_per_seq = csa_state->get_n_stream() > 1;
     const bool has_coupled = dsv4_batch_has_coupled(balloc.get_batch());
 
+    // the call's micro-batch cuts (llama_set_ubatch_cuts, in-call store fills), as the positions that start each segment
+    std::vector<llama_pos> cut_pos;
+    for (const uint32_t c : balloc.get_ubatch_cuts()) {
+        if (c > 0 && c < balloc.get_n_tokens()) {
+            cut_pos.push_back(balloc.get_batch().pos[c]);
+        }
+    }
+
     const auto make_context = [&](std::vector<llama_ubatch> ubatches) -> llama_memory_context_ptr {
         auto ubatches_raw = dsv4_build_raw_write_ubatches(ubatches);
 
@@ -1518,7 +1526,8 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
                 std::move(sinfos_raw_swa_write),
                 std::move(sinfos_raw_swa_read),
                 std::move(ubatches),
-                std::move(ubatches_raw));
+                std::move(ubatches_raw),
+                cut_pos);
     };
 
     // Independent sequences can share an equal-length ubatch.
@@ -2224,7 +2233,8 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
         slot_info_vec_t sinfos_raw_swa_write,
         slot_info_vec_t sinfos_raw_swa_read,
         std::vector<llama_ubatch> ubatches,
-        std::vector<llama_ubatch> ubatches_raw) :
+        std::vector<llama_ubatch> ubatches_raw,
+        const std::vector<llama_pos> & cut_pos) :
     ubatches(std::move(ubatches)),
     plans_csa(dsv4_build_comp_plans(this->ubatches, kv->get_csa_state()->get_ratio(), kv->get_csa_state()->is_overlap(), true,
                 kv->get_csa_state()->get_state_size(), kv->get_csa()->get_size(), kv->get_csa_state()->get_n_stream(),
@@ -2263,25 +2273,37 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
     status(ctx_raw->get_status()),
     kv(kv) {
     kv->update_rs_for_ubatches(this->ubatches);
+    // C1251: the first output and the first position of each sequence, per segment between the call's micro-batch cuts
+    // (one segment without cuts): a segment prunes (deepseek41, #33578) as a call that holds only it, so a state stored
+    // inside the call at a cut (llama_state_seq_store_at, C217) is the state of the calls cut there. The cuts are set
+    // for batches of one sequence only, and a micro-batch never spans a cut
     const uint32_t n_seq_max = this->kv->get_n_seq_max();
-    std::vector<llama_pos> p_min(n_seq_max, INT32_MAX);
-    std::vector<llama_pos> p_max(n_seq_max, -1);
-    std::vector<llama_pos> output_pos(n_seq_max, INT32_MAX);
+    const size_t   n_seg     = cut_pos.size() + 1;
+    seg_of_ubatch.assign(this->ubatches.size(), 0);
+    std::vector<std::vector<llama_pos>> p_min(n_seg, std::vector<llama_pos>(n_seq_max, INT32_MAX));
+    std::vector<std::vector<llama_pos>> p_max(n_seg, std::vector<llama_pos>(n_seq_max, -1));
+    std::vector<std::vector<llama_pos>> output_pos(n_seg, std::vector<llama_pos>(n_seq_max, INT32_MAX));
     for (size_t i = 0; i < this->ubatches.size(); i++) {
+        if (n_seg > 1 && this->ubatches[i].n_tokens > 0) {
+            seg_of_ubatch[i] = (uint32_t) (std::upper_bound(cut_pos.begin(), cut_pos.end(), this->ubatches[i].pos[0]) - cut_pos.begin());
+        }
+        const uint32_t g = seg_of_ubatch[i];
         for (uint32_t j = 0; j < this->ubatches[i].n_tokens; j++) {
             for (int32_t s = 0; s < this->ubatches[i].n_seq_id[j]; s++) {
                 const llama_seq_id seq_id = this->ubatches[i].seq_id[j][s];
-                p_min[seq_id] = std::min(p_min[seq_id], this->ubatches[i].pos[j]);
-                p_max[seq_id] = std::max(p_max[seq_id], this->ubatches[i].pos[j]);
+                p_min[g][seq_id] = std::min(p_min[g][seq_id], this->ubatches[i].pos[j]);
+                p_max[g][seq_id] = std::max(p_max[g][seq_id], this->ubatches[i].pos[j]);
                 if (this->ubatches[i].output && this->ubatches[i].output[j] != 0) {
-                    output_pos[seq_id] = std::min(output_pos[seq_id], this->ubatches[i].pos[j]);
+                    output_pos[g][seq_id] = std::min(output_pos[g][seq_id], this->ubatches[i].pos[j]);
                 }
             }
         }
     }
-    for (uint32_t i = 0; i < n_seq_max; i++) {
-        if (output_pos[i] == INT32_MAX && p_max[i] != -1) {
-            output_pos[i] = p_max[i];
+    for (size_t g = 0; g < n_seg; g++) {
+        for (uint32_t i = 0; i < n_seq_max; i++) {
+            if (output_pos[g][i] == INT32_MAX && p_max[g][i] != -1) {
+                output_pos[g][i] = p_max[g][i];
+            }
         }
     }
     this->output_pos = std::move(output_pos);
@@ -2460,12 +2482,15 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
     return reserve_plan_lid;
 }
 
+// C1251: the current micro-batch's segment (empty without micro-batches, as a reserve or update context has none)
 const std::vector<llama_pos> & llama_kv_cache_dsv4_context::get_output_pos() const {
-    return this->output_pos;
+    static const std::vector<llama_pos> none;
+    return this->output_pos.empty() || i_next >= seg_of_ubatch.size() ? none : this->output_pos[seg_of_ubatch[i_next]];
 }
 
 const std::vector<llama_pos> & llama_kv_cache_dsv4_context::get_p_min() const {
-    return this->p_min;
+    static const std::vector<llama_pos> none;
+    return this->p_min.empty() || i_next >= seg_of_ubatch.size() ? none : this->p_min[seg_of_ubatch[i_next]];
 }
 
 uint32_t llama_kv_cache_dsv4_context::get_n_rs_seq() const {
