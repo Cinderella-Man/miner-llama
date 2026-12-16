@@ -1757,6 +1757,16 @@ static std::string get_device_label(ggml_backend_dev_t dev) {
     return std::string(desc) + " (" + name + ")";
 }
 
+// the model file of LLAMA_ARCHS_MODEL_DIR for an architecture and config, empty when the variable is unset or the file is missing
+static std::string archs_model_file(const llm_arch arch, const bool moe) {
+    const char * dir = getenv("LLAMA_ARCHS_MODEL_DIR");
+    if (dir == nullptr) {
+        return "";
+    }
+    const std::string path = std::string(dir) + "/" + llama_arch_name(arch) + (moe ? "-moe" : "-dense") + ".gguf";
+    return std::filesystem::exists(path) ? path : "";
+}
+
 static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
     struct user_data_t {
         struct {
@@ -1925,11 +1935,29 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 char mixed_str[12] = {0};
 
                 bool skip = !arch_supported(arch) || (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.empty());
+                // LLAMA_ARCHS_MODEL_DIR=<dir>: the models from <dir>/<arch>-<dense|moe>.gguf (as -o writes them) instead of
+                // generated ones, so two builds whose generators differ score the same weights; an architecture without a file
+                // is skipped
+                const std::string model_file = archs_model_file(arch, moe);
+                if (getenv("LLAMA_ARCHS_MODEL_DIR") != nullptr && model_file.empty()) {
+                    skip = true;
+                }
+                const auto load = [&](const std::vector<ggml_backend_dev_t> & devs, llama_split_mode split_mode,
+                        const llama_model_tensor_buft_override * ovr, size_t cache_size) {
+                    if (model_file.empty()) {
+                        return get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, devs, split_mode, encode, ovr, cache_size);
+                    }
+                    FILE * f = fopen(model_file.c_str(), "rb");
+                    GGML_ASSERT(f != nullptr);
+                    auto mc = get_model_and_ctx(nullptr, f, seed, stdev, devs, split_mode, encode, ovr, cache_size);
+                    fclose(f);
+                    return mc;
+                };
                 bool test_executed = false;
                 bool test_ok = true;
                 if (!skip) {
                     if (logits_cpu.empty()) {
-                        model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
+                        model_and_ctx_cpu = load({}, LLAMA_SPLIT_MODE_LAYER, nullptr, 0);
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
                         if (!encode && getenv("LLAMA_ARCHS_LOGITS") != nullptr) {
                             std::vector<float> logits_all = logits_cpu;
@@ -1945,7 +1973,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
-                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size);
+                        model_and_ctx_dev = load(dc.devs, dc.split_mode, overrides, dc.moe_cache_size);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
